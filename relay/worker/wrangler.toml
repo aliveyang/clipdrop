@@ -1,0 +1,34 @@
+name = "clipdrop-relay"
+main = "src/index.mjs"
+compatibility_date = "2026-10-01"
+
+[assets]
+directory = "../../pwa"
+binding = "ASSETS"
+run_worker_first = true
+
+[[durable_objects.bindings]]
+name = "ROOM_DO"
+class_name = "RoomDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDO"]
+
+[vars]
+# Optional invite secret for public hosted relays; leave empty for open mode (still rate-limited)
+INVITE_SECRET = ""
+# Optional Cloudflare Turnstile secret key for /api/room/register
+TURNSTILE_SECRET = ""
+# Limits
+MAX_DEVICES_PER_ROOM = "10"
+TEXT_RATE_PER_MIN = "30"
+TEXT_BURST = "15"
+CHUNK_RATE_PER_MIN = "120"
+CHUNK_BURST = "30"
+REGISTER_PER_IP_PER_HOUR = "10"
+DAILY_REQUEST_LIMIT = "50000"
+DAILY_BYTES_LIMIT = "536870912"
+ACK_TIMEOUT_MS = "2500"
+MAX_TEXT_ENVELOPE_BYTES = "393216"
+MAX_CHUNK_BYTES = "1048592"

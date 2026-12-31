@@ -1,0 +1,392 @@
+import {
+  RE_DEVICE_ID,
+  RE_ROOM_ID,
+  constantTimeEqual,
+  errorResponse,
+  jsonResponse,
+  parseBinaryChunkHeaders,
+  sha256Hex,
+  validateJsonEnvelope
+} from "./protocol.mjs";
+
+const STORAGE_AUTH_HASH = "authHash";
+const STORAGE_REVOKED = "revoked";
+const STORAGE_LAST_ACTIVE = "lastActiveTs";
+
+/**
+ * RoomDO manages a single ClipDrop room using Cloudflare Durable Objects
+ * WebSocket Hibernation (`ctx.getWebSockets()` + `ws.serializeAttachment()`).
+ * No plaintext or message queues are ever persisted.
+ */
+export class RoomDO {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env || {};
+    /** @type {Map<string, { resolve: (ack: any) => void, pending: Set<string>, results: any[], timer: any }>} */
+    this.pendingAcks = new Map();
+    /** @type {{ text: { tokens: number, lastRefill: number }, chunk: { tokens: number, lastRefill: number } }} */
+    this.buckets = {
+      text: { tokens: this._num("TEXT_BURST", 15), lastRefill: Date.now() },
+      chunk: { tokens: this._num("CHUNK_BURST", 30), lastRefill: Date.now() }
+    };
+  }
+
+  _num(key, fallback) {
+    const v = Number(this.env[key]);
+    return Number.isFinite(v) && v > 0 ? v : fallback;
+  }
+
+  _consumeToken(kind) {
+    const now = Date.now();
+    const ratePerMin =
+      kind === "chunk" ? this._num("CHUNK_RATE_PER_MIN", 120) : this._num("TEXT_RATE_PER_MIN", 30);
+    const burst = kind === "chunk" ? this._num("CHUNK_BURST", 30) : this._num("TEXT_BURST", 15);
+    const bucket = this.buckets[kind];
+    const elapsedMin = Math.max(0, (now - bucket.lastRefill) / 60000);
+    bucket.tokens = Math.min(burst, bucket.tokens + elapsedMin * ratePerMin);
+    bucket.lastRefill = now;
+    if (bucket.tokens < 1) {
+      const retryAfterSec = Math.max(1, Math.ceil(((1 - bucket.tokens) / ratePerMin) * 60));
+      return { ok: false, retryAfterSec };
+    }
+    bucket.tokens -= 1;
+    return { ok: true, retryAfterSec: 0 };
+  }
+
+  async _getAuthHash() {
+    return (await this.ctx.storage.get(STORAGE_AUTH_HASH)) || null;
+  }
+
+  async _isRevoked() {
+    return Boolean(await this.ctx.storage.get(STORAGE_REVOKED));
+  }
+
+  async _verifyToken(rawToken) {
+    if (!rawToken || typeof rawToken !== "string" || rawToken.length < 16) return false;
+    const storedHash = await this._getAuthHash();
+    if (!storedHash) return false;
+    const candidateHash = await sha256Hex(rawToken);
+    return constantTimeEqual(candidateHash, storedHash);
+  }
+
+  _activeSockets() {
+    return this.ctx.getWebSockets();
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    if (request.method === "POST" && pathname === "/api/room/register") {
+      return this._handleRegister(request);
+    }
+    if (request.method === "POST" && pathname === "/api/room/revoke") {
+      return this._handleRevoke(request);
+    }
+    if (request.method === "GET" && pathname === "/ws/pc") {
+      return this._handleWsUpgrade(request, url);
+    }
+    if (request.method === "POST" && pathname === "/api/send") {
+      return this._handleSend(request);
+    }
+    if (request.method === "GET" && pathname === "/api/room/status") {
+      const sockets = this._activeSockets();
+      const devices = sockets.map((ws) => {
+        const meta = ws.deserializeAttachment() || {};
+        return { deviceId: meta.deviceId || "unknown", name: meta.name || "Desktop", status: meta.status || "online" };
+      });
+      return jsonResponse({ ok: true, onlineCount: devices.length, devices });
+    }
+    return errorResponse("INVALID_ENVELOPE", 404, "Unknown room endpoint");
+  }
+
+  async _handleRegister(request) {
+    const token = request.headers.get("X-PC-Auth-Token") || "";
+    if (!token || token.length < 16) {
+      return errorResponse("UNAUTHORIZED", 403, "Missing or invalid X-PC-Auth-Token");
+    }
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return errorResponse("INVALID_ENVELOPE", 400, "Invalid JSON body");
+    }
+    if (!RE_ROOM_ID.test(body?.roomId || "") || !RE_DEVICE_ID.test(body?.deviceId || "")) {
+      return errorResponse("INVALID_ENVELOPE", 400, "Invalid roomId or deviceId");
+    }
+
+    if (await this._isRevoked()) {
+      return errorResponse("ROOM_NOT_FOUND", 404, "Room has been revoked");
+    }
+
+    const existingHash = await this._getAuthHash();
+    const tokenHash = await sha256Hex(token);
+    if (existingHash) {
+      if (!constantTimeEqual(tokenHash, existingHash)) {
+        return errorResponse("UNAUTHORIZED", 403, "Room already registered with a different token");
+      }
+      await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
+      return jsonResponse({ ok: true, roomId: body.roomId, registered: false, reused: true });
+    }
+
+    await this.ctx.storage.put(STORAGE_AUTH_HASH, tokenHash);
+    await this.ctx.storage.put(STORAGE_REVOKED, false);
+    await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
+    return jsonResponse({ ok: true, roomId: body.roomId, registered: true, reused: false }, 201);
+  }
+
+  async _handleRevoke(request) {
+    if (await this._isRevoked()) {
+      return errorResponse("ROOM_NOT_FOUND", 404, "Room already revoked");
+    }
+    const token = request.headers.get("X-PC-Auth-Token") || "";
+    if (!(await this._verifyToken(token))) {
+      return errorResponse("UNAUTHORIZED", 403, "Invalid X-PC-Auth-Token");
+    }
+
+    await this.ctx.storage.put(STORAGE_REVOKED, true);
+    const revokeFrame = JSON.stringify({
+      v: 1,
+      type: "status",
+      status: "offline",
+      code: "ROOM_NOT_FOUND",
+      ts: Date.now()
+    });
+    for (const ws of this._activeSockets()) {
+      try {
+        ws.send(revokeFrame);
+        ws.close(1000, "room_revoked");
+      } catch {
+        // Ignore already-closed sockets
+      }
+    }
+    this._failAllPendingAcks("ROOM_NOT_FOUND");
+    return jsonResponse({ ok: true, revoked: true });
+  }
+
+  async _handleWsUpgrade(request, url) {
+    if (request.headers.get("Upgrade") !== "websocket") {
+      return errorResponse("INVALID_ENVELOPE", 426, "Expected WebSocket upgrade");
+    }
+    if (await this._isRevoked()) {
+      return errorResponse("ROOM_NOT_FOUND", 404, "Room has been revoked");
+    }
+    const roomId = url.searchParams.get("roomId") || "";
+    const deviceId = url.searchParams.get("deviceId") || "";
+    const name = (url.searchParams.get("name") || "Desktop").slice(0, 64);
+    if (!RE_ROOM_ID.test(roomId) || !RE_DEVICE_ID.test(deviceId)) {
+      return errorResponse("INVALID_ENVELOPE", 400, "Invalid roomId or deviceId");
+    }
+
+    const token = request.headers.get("X-PC-Auth-Token") || "";
+    if (!(await this._verifyToken(token))) {
+      return errorResponse("UNAUTHORIZED", 403, "Invalid X-PC-Auth-Token");
+    }
+
+    const maxDevices = this._num("MAX_DEVICES_PER_ROOM", 10);
+    const existing = this._activeSockets();
+    const sameDevice = existing.find((ws) => (ws.deserializeAttachment() || {}).deviceId === deviceId);
+    if (!sameDevice && existing.length >= maxDevices) {
+      return errorResponse("RATE_LIMITED", 429, `Room device limit (${maxDevices}) reached`);
+    }
+    if (sameDevice) {
+      try {
+        sameDevice.close(1000, "replaced_by_reconnect");
+      } catch {
+        // Ignore
+      }
+    }
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({
+      roomId,
+      deviceId,
+      name,
+      status: "online",
+      connectedAt: Date.now()
+    });
+    await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async _handleSend(request) {
+    if (await this._isRevoked()) {
+      return errorResponse("ROOM_NOT_FOUND", 404, "Room has been revoked");
+    }
+    if (!(await this._getAuthHash())) {
+      return errorResponse("ROOM_NOT_FOUND", 404, "Room not found");
+    }
+
+    const sockets = this._activeSockets();
+    if (sockets.length === 0) {
+      return errorResponse("DEVICE_OFFLINE", 409, "No online desktop clients in room");
+    }
+
+    const contentType = (request.headers.get("Content-Type") || "").toLowerCase();
+    let msgId;
+    let frameToSend;
+    let isChunk = false;
+
+    if (contentType.includes("application/octet-stream")) {
+      const parsed = parseBinaryChunkHeaders(request.headers);
+      if (parsed.error) {
+        return errorResponse("INVALID_ENVELOPE", 400, parsed.error);
+      }
+      isChunk = true;
+      const rl = this._consumeToken("chunk");
+      if (!rl.ok) {
+        return errorResponse("RATE_LIMITED", 429, "Chunk rate limit exceeded", {
+          "Retry-After": String(rl.retryAfterSec)
+        });
+      }
+      const rawBuf = new Uint8Array(await request.arrayBuffer());
+      const maxChunkBytes = this._num("MAX_CHUNK_BYTES", 1048592);
+      if (rawBuf.byteLength < 16 || rawBuf.byteLength > maxChunkBytes) {
+        return errorResponse("PAYLOAD_TOO_LARGE", 413, `Chunk size must be 16..${maxChunkBytes} bytes`);
+      }
+      // Forward binary chunk as JSON envelope metadata + base64url ciphertext over WS (or binary framing)
+      // Encode cleanly for WS Hibernation reliability across both browser and Go clients.
+      const metaBytes = new TextEncoder().encode(JSON.stringify(parsed.meta));
+      const frame = new Uint8Array(4 + metaBytes.byteLength + rawBuf.byteLength);
+      new DataView(frame.buffer).setUint32(0, metaBytes.byteLength, false);
+      frame.set(metaBytes, 4);
+      frame.set(rawBuf, 4 + metaBytes.byteLength);
+      msgId = parsed.meta.msgId;
+      frameToSend = frame;
+    } else {
+      const rawText = await request.text();
+      const maxTextBytes = this._num("MAX_TEXT_ENVELOPE_BYTES", 393216);
+      if (rawText.length > maxTextBytes) {
+        return errorResponse("PAYLOAD_TOO_LARGE", 413, `Envelope exceeds ${maxTextBytes} bytes`);
+      }
+      let env;
+      try {
+        env = JSON.parse(rawText);
+      } catch {
+        return errorResponse("INVALID_ENVELOPE", 400, "Invalid JSON payload");
+      }
+      const err = validateJsonEnvelope(env);
+      if (err) return errorResponse("INVALID_ENVELOPE", 400, err);
+
+      isChunk = env.type === "file-chunk";
+      const rl = this._consumeToken(isChunk ? "chunk" : "text");
+      if (!rl.ok) {
+        return errorResponse("RATE_LIMITED", 429, "Rate limit exceeded", {
+          "Retry-After": String(rl.retryAfterSec)
+        });
+      }
+      msgId = env.msgId;
+      frameToSend = rawText;
+    }
+
+    const targets = [];
+    for (const ws of sockets) {
+      const meta = ws.deserializeAttachment() || {};
+      const deviceId = meta.deviceId || "unknown";
+      try {
+        ws.send(frameToSend);
+        targets.push(deviceId);
+      } catch {
+        // Skip broken sockets
+      }
+    }
+
+    if (targets.length === 0) {
+      return errorResponse("DEVICE_OFFLINE", 409, "No reachable desktop clients");
+    }
+
+    await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
+    const acks = await this._waitForAcks(msgId, targets, this._num("ACK_TIMEOUT_MS", 2500));
+    const delivered = acks.filter((a) => a.status === "ok" || a.status === "locked").length;
+    return jsonResponse({ ok: true, msgId, delivered, totalTargets: targets.length, acks });
+  }
+
+  _waitForAcks(msgId, targetDeviceIds, timeoutMs) {
+    return new Promise((resolve) => {
+      const pending = new Set(targetDeviceIds);
+      const results = [];
+      const finish = () => {
+        clearTimeout(timer);
+        this.pendingAcks.delete(msgId);
+        for (const id of pending) {
+          results.push({ deviceId: id, status: "timeout", code: "ACK_TIMEOUT" });
+        }
+        resolve(results);
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      this.pendingAcks.set(msgId, { resolve: finish, pending, results, timer });
+    });
+  }
+
+  _failAllPendingAcks(code) {
+    for (const [, entry] of this.pendingAcks.entries()) {
+      clearTimeout(entry.timer);
+      for (const id of entry.pending) {
+        entry.results.push({ deviceId: id, status: "error", code });
+      }
+      entry.pending.clear();
+      entry.resolve();
+    }
+    this.pendingAcks.clear();
+  }
+
+  async webSocketMessage(ws, message) {
+    if (typeof message !== "string") return;
+    let data;
+    try {
+      data = JSON.parse(message);
+    } catch {
+      return;
+    }
+    const meta = ws.deserializeAttachment() || {};
+    if (data.type === "ping") {
+      try {
+        ws.send(JSON.stringify({ v: 1, type: "pong", roomId: meta.roomId, msgId: data.msgId || "pong", ts: Date.now() }));
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (data.type === "status" && (data.status === "online" || data.status === "locked")) {
+      ws.serializeAttachment({ ...meta, status: data.status });
+      return;
+    }
+    if (data.type === "ack" && data.msgId) {
+      const entry = this.pendingAcks.get(data.msgId);
+      if (!entry) return;
+      const deviceId = meta.deviceId || data.deviceId || "unknown";
+      if (entry.pending.has(deviceId)) {
+        entry.pending.delete(deviceId);
+        entry.results.push({
+          deviceId,
+          name: meta.name || "Desktop",
+          status: data.status || "ok",
+          code: data.code || null
+        });
+        if (entry.pending.size === 0) {
+          entry.resolve();
+        }
+      }
+    }
+  }
+
+  async webSocketClose(ws) {
+    const meta = ws.deserializeAttachment() || {};
+    const deviceId = meta.deviceId;
+    if (!deviceId) return;
+    for (const [, entry] of this.pendingAcks.entries()) {
+      if (entry.pending.has(deviceId)) {
+        entry.pending.delete(deviceId);
+        entry.results.push({ deviceId, status: "offline", code: "DEVICE_OFFLINE" });
+        if (entry.pending.size === 0) entry.resolve();
+      }
+    }
+  }
+
+  async webSocketError(ws) {
+    await this.webSocketClose(ws);
+  }
+}
