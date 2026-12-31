@@ -6,8 +6,8 @@
   "launch_handler": {
     "client_mode": "navigate-existing"
   },
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#0c0d10",
+  "theme_color": "#0c0d10",
   "icons": [
     {
       "src": "/icons/icon.svg",

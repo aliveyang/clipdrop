@@ -23,8 +23,18 @@ export function setStatus(kind, text) {
 
 export function setFeedback(text, kind = "") {
   const el = $("feedback");
-  el.className = `feedback ${kind}`;
+  el.className = `feedback${kind ? " " + kind : ""}`;
   el.textContent = text;
+}
+
+export function flashButtonLabel(btn, nextLabel, duration = 1400) {
+  if (!btn) return;
+  if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+  btn.textContent = nextLabel;
+  clearTimeout(btn._flashTimer);
+  btn._flashTimer = setTimeout(() => {
+    btn.textContent = btn.dataset.origLabel || "";
+  }, duration);
 }
 
 export function renderIncomingOffers(store, { onAccept, onDismiss }) {
@@ -43,28 +53,31 @@ export function renderIncomingOffers(store, { onAccept, onDismiss }) {
   for (const o of items) {
     if (o.status === OFFER_STATUS.PENDING && now > o.expiresAt) o.status = OFFER_STATUS.EXPIRED;
     const li = document.createElement("li");
-    li.className = "item-row";
+    li.className = "row-item";
 
     const info = document.createElement("div");
-    info.className = "item-info";
+    info.className = "row-main";
+
     const title = document.createElement("div");
-    title.className = "item-title";
+    title.className = "row-title";
     title.textContent = o.name;
     title.title = o.name;
 
     const meta = document.createElement("div");
-    meta.className = "item-meta";
+    meta.className = "row-meta";
+
+    let pct = -1;
     if (o.status === OFFER_STATUS.PENDING) {
-      meta.append(`来自 ${o.senderName || "其他设备"} · ${formatBytes(o.size)} · 剩余 `);
+      meta.append(`${o.senderName || "其他设备"} · ${formatBytes(o.size)} · `);
       const cd = document.createElement("span");
       cd.dataset.countdown = String(o.expiresAt);
       cd.textContent = formatRemain(o.expiresAt);
       meta.append(cd);
     } else if (o.status === OFFER_STATUS.ACCEPTING || o.status === OFFER_STATUS.RECEIVING) {
-      const pct = o.totalChunks > 0 ? Math.min(100, Math.round((o.receivedChunks / o.totalChunks) * 100)) : 0;
-      meta.textContent = `正在接收 ${pct}% (${o.receivedChunks}/${o.totalChunks}) · ${formatBytes(o.size)}`;
+      pct = o.totalChunks > 0 ? Math.min(100, Math.round((o.receivedChunks / o.totalChunks) * 100)) : 0;
+      meta.textContent = `接收中 ${pct}% · ${formatBytes(o.size)}`;
     } else if (o.status === OFFER_STATUS.DONE) {
-      meta.textContent = `已接收完成 · ${formatBytes(o.size)}`;
+      meta.textContent = `已保存 · ${formatBytes(o.size)}`;
     } else if (o.status === OFFER_STATUS.EXPIRED) {
       meta.textContent = `已过期 · ${formatBytes(o.size)}`;
     } else {
@@ -74,8 +87,18 @@ export function renderIncomingOffers(store, { onAccept, onDismiss }) {
     info.appendChild(title);
     info.appendChild(meta);
 
+    if (pct >= 0) {
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      info.appendChild(track);
+    }
+
     const actions = document.createElement("div");
-    actions.className = "item-actions";
+    actions.className = "row-actions";
     if (o.status === OFFER_STATUS.PENDING) {
       const acceptBtn = document.createElement("button");
       acceptBtn.className = "btn primary sm";
@@ -85,7 +108,7 @@ export function renderIncomingOffers(store, { onAccept, onDismiss }) {
       actions.appendChild(acceptBtn);
     }
     const dismissBtn = document.createElement("button");
-    dismissBtn.className = "btn secondary sm";
+    dismissBtn.className = "btn ghost sm";
     dismissBtn.type = "button";
     dismissBtn.textContent = o.status === OFFER_STATUS.PENDING ? "忽略" : "关闭";
     dismissBtn.addEventListener("click", () => onDismiss(o.fileId));
@@ -114,59 +137,62 @@ export function renderOutgoingOffers(store, { onCancel }) {
 
   for (const st of visible) {
     const li = document.createElement("li");
-    li.className = "item-row";
+    li.className = "row-item";
     const active = !st.cancelled && now <= st.meta.expiresAt;
 
     const info = document.createElement("div");
-    info.className = "item-info";
+    info.className = "row-main";
+
     const title = document.createElement("div");
-    title.className = "item-title";
+    title.className = "row-title";
     title.textContent = st.meta.name;
     title.title = st.meta.name;
 
     const meta = document.createElement("div");
-    meta.className = "item-meta";
+    meta.className = "row-meta";
+
+    let pct = -1;
+    if (st.progress.size > 0) {
+      const progresses = [...st.progress.values()];
+      const sumCompleted = progresses.reduce((acc, p) => acc + p.completed, 0);
+      const sumTotal = progresses.reduce((acc, p) => acc + p.total, 0) || 1;
+      pct = Math.min(100, Math.round((sumCompleted / sumTotal) * 100));
+    }
+
     if (active) {
-      meta.append(`${formatBytes(st.meta.size)} · 剩余 `);
+      meta.append(`${formatBytes(st.meta.size)} · `);
       const cd = document.createElement("span");
       cd.dataset.countdown = String(st.meta.expiresAt);
       cd.textContent = formatRemain(st.meta.expiresAt);
-      meta.append(cd, ` · 传输中 ${st.activeTransfers} / 已领 ${st.completedCount}`);
+      meta.append(cd);
+      const extra = [];
+      if (pct >= 0) extra.push(`传输中 ${pct}%`);
+      else if (st.activeTransfers > 0) extra.push(`传输中 ${st.activeTransfers}`);
+      if (st.completedCount > 0) extra.push(`已领 ${st.completedCount}`);
+      if (extra.length) meta.append(` · ${extra.join(" / ")}`);
     } else {
-      meta.textContent = `${formatBytes(st.meta.size)} · 已过期（进行中 ${st.activeTransfers}）`;
+      meta.textContent = `${formatBytes(st.meta.size)} · 传输中 ${pct >= 0 ? pct + "%" : st.activeTransfers}`;
     }
 
     info.appendChild(title);
     info.appendChild(meta);
 
-    // Per-offer inline progress bar (prevents multiple concurrent sends from clobbering a single global bar)
-    if (st.progress.size > 0) {
-      const progresses = [...st.progress.values()];
-      const sumCompleted = progresses.reduce((acc, p) => acc + p.completed, 0);
-      const sumTotal = progresses.reduce((acc, p) => acc + p.total, 0) || 1;
-      const pct = Math.min(100, Math.round((sumCompleted / sumTotal) * 100));
-      const wrap = document.createElement("div");
-      wrap.className = "progress";
-      wrap.style.marginTop = "6px";
-      const bar = document.createElement("div");
-      bar.className = "progress-bar";
+    if (pct >= 0) {
+      const track = document.createElement("div");
+      track.className = "progress-track";
       const fill = document.createElement("div");
       fill.className = "progress-fill";
       fill.style.width = `${pct}%`;
-      bar.appendChild(fill);
-      const txt = document.createElement("span");
-      txt.textContent = `${pct}% (${sumCompleted}/${sumTotal})`;
-      wrap.appendChild(bar);
-      wrap.appendChild(txt);
-      info.appendChild(wrap);
+      track.appendChild(fill);
+      info.appendChild(track);
     }
 
     const actions = document.createElement("div");
-    actions.className = "item-actions";
+    actions.className = "row-actions";
     const cancelBtn = document.createElement("button");
-    cancelBtn.className = "btn danger-outline sm";
+    cancelBtn.className = "btn text-danger sm";
     cancelBtn.type = "button";
-    cancelBtn.textContent = "取消分享";
+    cancelBtn.textContent = "取消";
     cancelBtn.addEventListener("click", () => onCancel(st.meta.fileId));
     actions.appendChild(cancelBtn);
 
@@ -211,35 +237,45 @@ export function renderReceivedTexts(receivedTexts) {
   ul.innerHTML = "";
   for (const item of receivedTexts) {
     const li = document.createElement("li");
-    li.className = "item-row";
+    li.className = "row-item clickable";
 
     const info = document.createElement("div");
-    info.className = "item-info";
+    info.className = "row-main";
     const body = document.createElement("div");
-    body.className = "item-text";
+    body.className = "row-text";
     body.textContent = item.text;
     const meta = document.createElement("div");
-    meta.className = "item-meta";
-    meta.textContent = new Date(item.ts).toLocaleTimeString();
+    meta.className = "row-meta";
+    meta.textContent = new Date(item.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     info.appendChild(body);
     info.appendChild(meta);
 
     const actions = document.createElement("div");
-    actions.className = "item-actions";
+    actions.className = "row-actions";
     const copyBtn = document.createElement("button");
-    copyBtn.className = "btn secondary sm";
+    copyBtn.className = "btn ghost sm";
     copyBtn.type = "button";
     copyBtn.textContent = "复制";
-    copyBtn.addEventListener("click", async () => {
+
+    const doCopy = async () => {
       try {
         await navigator.clipboard.writeText(item.text);
-        setFeedback("已复制到手机剪贴板", "ok");
+        flashButtonLabel(copyBtn, "已复制");
       } catch {
         setFeedback("浏览器未允许写入剪贴板，请长按文本复制", "error");
       }
-    });
-    actions.appendChild(copyBtn);
+    };
 
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      doCopy();
+    });
+    li.addEventListener("click", () => {
+      if (window.getSelection()?.toString().trim()) return;
+      doCopy();
+    });
+
+    actions.appendChild(copyBtn);
     li.appendChild(info);
     li.appendChild(actions);
     ul.appendChild(li);

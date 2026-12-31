@@ -58,7 +58,9 @@ const state = {
   busy: false,
   statusTimer: null,
   uiTickTimer: null,
-  receivedTexts: []
+  receivedTexts: [],
+  peerNames: [],
+  peersSig: null
 };
 
 function getAuth() {
@@ -86,17 +88,33 @@ function detectDeviceName() {
   return "网页端";
 }
 
+function updateFooter() {
+  const el = $("deviceInfo");
+  if (!el) return;
+  if (store.hasActiveTransfers()) {
+    el.textContent = "文件传输中，请保持页面亮屏";
+    return;
+  }
+  if (state.peerNames.length > 0) {
+    el.textContent = `已连接：${state.peerNames.join("、")}`;
+  } else {
+    el.textContent = "";
+  }
+}
+
 function rerenderIncoming() {
   renderIncomingOffers(store, {
     onAccept: acceptIncomingOffer,
     onDismiss: dismissIncomingOffer
   });
+  updateFooter();
 }
 
 function rerenderOutgoing() {
   renderOutgoingOffers(store, {
     onCancel: cancelOutgoingOffer
   });
+  updateFooter();
 }
 
 async function acquireWakeLock() {
@@ -124,7 +142,7 @@ async function releaseWakeLockIfIdle() {
 async function updateQueueBadge() {
   const items = await listOfflineQueue();
   $("queueCount").textContent = String(items.length);
-  $("retryQueueBtn").classList.toggle("hidden", items.length === 0);
+  $("retryQueueBar").classList.toggle("hidden", items.length === 0);
 }
 
 const wsSession = new WsSession({
@@ -139,7 +157,7 @@ const wsSession = new WsSession({
       releaseWakeLockIfIdle();
     }
   },
-  onRevoked: () => setStatus("warn", "房间已失效，请重新扫码")
+  onRevoked: () => setStatus("warn", "配对已失效，请重新扫码")
 });
 
 async function refreshRoomStatus() {
@@ -149,32 +167,36 @@ async function refreshRoomStatus() {
     if (!res.ok) return;
     const data = await res.json();
     const peers = (data.devices || []).filter((d) => d.deviceId !== state.deviceId);
+    state.peerNames = peers.map((d) => d.name);
 
-    const sel = $("targetSelect");
-    const prev = sel.value;
-    sel.innerHTML = `<option value="">同房间全部其他设备</option>`;
-    for (const p of peers) {
-      const opt = document.createElement("option");
-      opt.value = p.deviceId;
-      const icon = p.kind === "pwa" ? "📱 " : "💻 ";
-      opt.textContent = `${icon}${p.name}${p.status === "locked" ? " (锁屏)" : ""}`;
-      sel.appendChild(opt);
+    const peersSig = peers.map((p) => `${p.deviceId}:${p.name}:${p.status}`).join("|");
+    if (peersSig !== state.peersSig) {
+      state.peersSig = peersSig;
+      const sel = $("targetSelect");
+      const prev = sel.value;
+      sel.innerHTML = `<option value="">全部设备</option>`;
+      for (const p of peers) {
+        const opt = document.createElement("option");
+        opt.value = p.deviceId;
+        opt.textContent = p.status === "locked" ? `${p.name} (锁屏)` : p.name;
+        sel.appendChild(opt);
+      }
+      sel.value = peers.some((p) => p.deviceId === prev) ? prev : "";
     }
-    sel.value = prev;
 
     const wsConnected = wsSession.isOpen();
     if (peers.length === 0) {
-      setStatus("warn", wsConnected ? "仅本机在线" : "未检测到其他设备");
-      $("deviceInfo").textContent = "等待其他电脑或设备上线…";
+      setStatus("warn", wsConnected ? "仅本机在线" : "等待设备在线");
+      updateFooter();
       return;
     }
     const anyLocked = peers.some((d) => d.status === "locked");
     if (anyLocked) {
-      setStatus("locked", "目标电脑锁屏");
+      setStatus("locked", "目标已锁屏");
     } else {
-      setStatus(wsConnected ? "ok" : "relay", `双向加密在线 · ${peers.length} 台对端`);
+      setStatus(wsConnected ? "ok" : "relay", `在线 · ${peers.length} 台`);
     }
-    $("deviceInfo").textContent = `同房间设备：${peers.map((d) => d.name).join("、")}`;
+    updateFooter();
   } catch {
     setStatus("warn", "网络不可达");
   }
@@ -262,7 +284,7 @@ async function handleWsTextFrame(rawText) {
 
   if (env.type === "file-cancel") {
     const cancelMsg = JSON.parse(decodeUtf8(plainBytes));
-    if (store.cancelIncoming(cancelMsg.fileId, "发送端已取消分享")) {
+    if (store.cancelIncoming(cancelMsg.fileId, "发送端已取消")) {
       rerenderIncoming();
       releaseWakeLockIfIdle();
     }
@@ -272,7 +294,6 @@ async function handleWsTextFrame(rawText) {
 
   if (env.type === "file-meta") {
     const meta = JSON.parse(decodeUtf8(plainBytes));
-    // Pure validation before allocating OPFS/memory sink
     const check = store.validateIncomingMeta(meta);
     if (!check.ok) {
       wsSession.sendAck(env.msgId, "error", check.code);
@@ -341,7 +362,7 @@ async function processDecryptedChunk(env, plainBytes) {
     try {
       await tr.sink.write(env.chunkIndex, plainBytes);
     } catch (err) {
-      store.cancelIncoming(env.fileId, err.message || "写入本地缓存失败");
+      store.cancelIncoming(env.fileId, err.message || "写入缓存失败");
       rerenderIncoming();
       await releaseWakeLockIfIdle();
       wsSession.sendAck(env.msgId, "error", "INVALID_ENVELOPE");
@@ -373,10 +394,9 @@ async function processDecryptedChunk(env, plainBytes) {
       cleanup();
     }, 15_000);
 
-    // Detach sink before completeIncoming so its abort() does not delete the file mid-download
     tr.sink = null;
     store.completeIncoming(env.fileId);
-    setFeedback(`已接收并开始保存：${tr.meta.name}`, "ok");
+    setFeedback(`已保存：${tr.meta.name}`, "ok");
     wsSession.sendAck(env.msgId, "ok");
   } catch (err) {
     store.cancelIncoming(env.fileId, err.message || "文件校验失败");
@@ -392,14 +412,14 @@ async function acceptIncomingOffer(fileId) {
   if (!current) return;
   if (current.size > WARN_MEMORY_BYTES && !(await supportsOpfsStreaming())) {
     const ok = window.confirm(
-      `该文件大小约 ${formatBytes(current.size)}，超过 50 MB。当前浏览器不支持流式缓存，需在内存中拼装文件，是否继续接收？`
+      `该文件约 ${formatBytes(current.size)}（超过 50 MB），当前浏览器需在内存中接收，是否继续？`
     );
     if (!ok) return;
   }
 
   const res = store.beginAccept(fileId);
   if (!res.ok) {
-    if (res.reason === "PAYLOAD_TOO_LARGE") setFeedback("文件超过 200 MB 上限，无法接收", "error");
+    if (res.reason === "PAYLOAD_TOO_LARGE") setFeedback("文件超过 200 MB 上限", "error");
     rerenderIncoming();
     return;
   }
@@ -513,7 +533,7 @@ async function streamOfferToPeer(st, receiverDeviceId, controller) {
     if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
 
     succeeded = true;
-    setFeedback(`已完成向对方传输：${meta.name}`, "ok");
+    setFeedback(`已发送完成：${meta.name}`, "ok");
   } catch (err) {
     if (err?.name !== "AbortError") {
       setFeedback(`文件传输失败：${err.message}`, "error");
@@ -528,7 +548,7 @@ async function streamOfferToPeer(st, receiverDeviceId, controller) {
 async function tryBindFromPairingUrl(rawUrl) {
   const parsed = parsePairingUrl(rawUrl);
   if (!parsed) {
-    throw new Error("配对链接格式无效，需要包含 /r/<roomId>#<43位密钥>.<鉴权令牌>，请重新扫描电脑二维码");
+    throw new Error("配对链接无效，请重新扫描电脑端二维码");
   }
   const cryptoKey = await importRoomKey(parsed.keyBase64url, { extractable: false });
   const deviceId = state.deviceId || `pwa-${randomId(12)}`;
@@ -547,6 +567,11 @@ async function tryBindFromPairingUrl(rawUrl) {
   state.deviceName = deviceName;
 }
 
+function closeMoreMenu() {
+  $("moreMenu").classList.add("hidden");
+  $("moreMenuBtn").setAttribute("aria-expanded", "false");
+}
+
 async function initPairing() {
   let autoBindError = "";
   const fromUrl = parsePairingUrl(window.location.href);
@@ -559,7 +584,7 @@ async function initPairing() {
       autoBindError = err?.message || String(err);
     }
   } else if (window.location.hash && window.location.hash.length > 1) {
-    autoBindError = "链接中的配对参数格式不匹配或路径已丢失，请复制完整配对链接手动绑定";
+    autoBindError = "配对链接不完整，请复制电脑端的完整链接手动绑定";
   }
 
   if (!state.cryptoKey || !state.pwaAuthToken) {
@@ -575,20 +600,35 @@ async function initPairing() {
 
   if (!state.cryptoKey || !state.pwaAuthToken) {
     wsSession.close();
+    if (state.statusTimer) {
+      clearInterval(state.statusTimer);
+      state.statusTimer = null;
+    }
+    if (state.uiTickTimer) {
+      clearInterval(state.uiTickTimer);
+      state.uiTickTimer = null;
+    }
+    state.peersSig = null;
+    closeMoreMenu();
+    $("menuWrap").classList.add("hidden");
     $("pairingPrompt").classList.remove("hidden");
     $("composer").classList.add("hidden");
-    setStatus("warn", "未绑定或需升级扫码");
+    state.peerNames = [];
+    updateFooter();
+    setStatus("warn", "未绑定");
     if (autoBindError) {
-      $("pairingReason").textContent = `自动绑定未完成：${autoBindError}`;
+      $("pairingReason").textContent = autoBindError;
     } else if (isStandalone()) {
-      $("pairingReason").textContent =
-        "独立应用（主屏幕模式）与浏览器存储相互隔离，或当前需要升级鉴权。请粘贴电脑端最新完整配对链接，或重新扫码绑定。";
+      $("pairingReason").textContent = "主屏幕应用需单独绑定一次，请粘贴电脑端配对链接。";
+    } else {
+      $("pairingReason").textContent = "扫描电脑端二维码，或粘贴完整配对链接。";
     }
     return;
   }
 
   $("pairingPrompt").classList.add("hidden");
   $("composer").classList.remove("hidden");
+  $("menuWrap").classList.remove("hidden");
   await updateQueueBadge();
   wsSession.connect(getAuth());
   await refreshRoomStatus();
@@ -605,7 +645,7 @@ async function initPairing() {
   if (sharedParts.length > 0) {
     $("textInput").value = sharedParts.join("\n");
     window.history.replaceState(null, "", `/r/${state.roomId}`);
-    setFeedback("已载入分享内容，点击「发送文字」即可投递", "ok");
+    setFeedback("已载入分享内容，点「发送」即可投递", "ok");
   }
   $("textInput").focus();
 }
@@ -645,7 +685,7 @@ async function sendTextPayload(text, createdTs = Date.now(), fromQueueId = null)
       await enqueueOfflineText(await encryptOfflineItem(qid, text, createdTs));
       await updateQueueBadge();
       setStatus("warn", "已暂存待补发");
-      setFeedback("目标设备离线，已加密暂存本地队列，对方上线后点「补发离线队列」", "error");
+      setFeedback("设备离线，已暂存本地队列", "error");
       return false;
     }
     throw new Error(friendlyError("DEVICE_OFFLINE"));
@@ -656,11 +696,11 @@ async function sendTextPayload(text, createdTs = Date.now(), fromQueueId = null)
   await updateQueueBadge();
   const lockedCount = (out.acks || []).filter((a) => a.status === "locked").length;
   if (lockedCount > 0) {
-    setStatus("locked", "电脑锁屏");
-    setFeedback(`已暂存到 ${lockedCount} 台锁屏电脑，解锁后自动写入`, "ok");
+    setStatus("locked", "目标已锁屏");
+    setFeedback(`已暂存至 ${lockedCount} 台锁屏电脑，解锁后自动写入`, "ok");
   } else {
-    setStatus("ok", `已送达 ${out.delivered} 台`);
-    setFeedback(`已送达 ${out.delivered}/${out.totalTargets} 台设备`, "ok");
+    setStatus("ok", `在线 · ${out.delivered} 台`);
+    setFeedback(`已送达 ${out.delivered} 台设备`, "ok");
   }
   return true;
 }
@@ -687,6 +727,7 @@ async function handleRetryQueue() {
   const items = await listOfflineQueue();
   if (!items.length) return;
   state.busy = true;
+  $("retryQueueBtn").disabled = true;
   try {
     let sent = 0;
     for (const item of items) {
@@ -695,11 +736,12 @@ async function handleRetryQueue() {
       if (ok) sent++;
       else break;
     }
-    if (sent > 0) setFeedback(`已补发 ${sent} 条离线消息`, "ok");
+    if (sent > 0) setFeedback(`已补发 ${sent} 条消息`, "ok");
   } catch (err) {
     setFeedback(`补发失败：${err.message}`, "error");
   } finally {
     state.busy = false;
+    $("retryQueueBtn").disabled = false;
     await updateQueueBadge();
   }
 }
@@ -707,18 +749,18 @@ async function handleRetryQueue() {
 async function handleFileSelect(file) {
   if (!file || state.busy || !state.cryptoKey) return;
   if (file.size > MAX_FILE_BYTES) {
-    setFeedback(`文件超过 200 MB 上限（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB）`, "error");
+    setFeedback(`文件超过 200 MB 上限（${(file.size / 1024 / 1024).toFixed(1)} MB）`, "error");
     $("fileInput").value = "";
     return;
   }
   if (!wsSession.isOpen()) {
-    setFeedback("当前未建立实时连接，无法等待对方确认接收，请稍候重连", "error");
+    setFeedback("当前未连接，请稍候重试", "error");
     $("fileInput").value = "";
     return;
   }
 
   state.busy = true;
-  setFeedback(`正在流式计算 ${file.name} 校验值…`);
+  setFeedback(`正在准备 ${file.name}…`);
   try {
     const fullSha = await sha256BlobStream(file);
     const chunkSize = chooseChunkSize(file.size);
@@ -758,9 +800,9 @@ async function handleFileSelect(file) {
     }
 
     rerenderOutgoing();
-    setFeedback(`已向 ${out.delivered} 台设备发出通知，等待对方点击「接收」（5 分钟有效）`, "ok");
+    setFeedback(`已通知 ${out.delivered} 台设备，等待对方接收`, "ok");
   } catch (err) {
-    setFeedback(`发起文件分享失败：${err.message}`, "error");
+    setFeedback(`分享失败：${err.message}`, "error");
   } finally {
     state.busy = false;
     $("fileInput").value = "";
@@ -768,38 +810,94 @@ async function handleFileSelect(file) {
 }
 
 $("sendTextBtn").addEventListener("click", () => handleSendText());
+$("textInput").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    handleSendText();
+  }
+});
+$("textInput").addEventListener("paste", (e) => {
+  const file = e.clipboardData?.files?.[0];
+  if (file) {
+    e.preventDefault();
+    handleFileSelect(file);
+  }
+});
+
 $("pasteSendBtn").addEventListener("click", async () => {
   try {
     const clip = await navigator.clipboard.readText();
     if (!clip || !clip.trim()) {
-      setFeedback("手机剪贴板为空", "error");
+      setFeedback("剪贴板为空", "error");
       return;
     }
     await handleSendText(clip);
   } catch {
-    setFeedback("浏览器未授权读取剪贴板，请长按输入框手动粘贴", "error");
+    setFeedback("未授权读取剪贴板，请长按输入框粘贴", "error");
   }
 });
-$("testSendBtn").addEventListener("click", () => handleSendText("跨端快投配对测试成功 ✅"));
+
 $("retryQueueBtn").addEventListener("click", () => handleRetryQueue());
 $("clearTextsBtn").addEventListener("click", () => {
   state.receivedTexts = [];
   renderReceivedTexts(state.receivedTexts);
 });
+$("pickFileBtn").addEventListener("click", () => $("fileInput").click());
 $("fileInput").addEventListener("change", (e) => {
   if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
 });
+
+const composerBox = $("composerBox");
+let dragDepth = 0;
+composerBox.addEventListener("dragenter", (e) => {
+  if (e.dataTransfer?.types?.includes("Files")) {
+    e.preventDefault();
+    dragDepth += 1;
+    composerBox.classList.add("dragover");
+  }
+});
+composerBox.addEventListener("dragover", (e) => {
+  if (e.dataTransfer?.types?.includes("Files")) {
+    e.preventDefault();
+  }
+});
+composerBox.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) composerBox.classList.remove("dragover");
+});
+composerBox.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  composerBox.classList.remove("dragover");
+  if (e.dataTransfer?.files?.[0]) handleFileSelect(e.dataTransfer.files[0]);
+});
+
 $("bindBtn").addEventListener("click", async () => {
   try {
     await tryBindFromPairingUrl($("pairingUrlInput").value);
     window.history.replaceState(null, "", `/r/${state.roomId}`);
     await initPairing();
-    setFeedback("绑定成功", "ok");
+    setFeedback("已绑定", "ok");
   } catch (err) {
     $("pairingReason").textContent = err.message;
   }
 });
+
+$("moreMenuBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = $("moreMenu").classList.toggle("hidden") === false;
+  $("moreMenuBtn").setAttribute("aria-expanded", String(open));
+});
+document.addEventListener("click", (e) => {
+  if (!$("menuWrap").contains(e.target)) closeMoreMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeMoreMenu();
+});
+
 $("resetPairBtn").addEventListener("click", async () => {
+  closeMoreMenu();
+  if (!window.confirm("重新绑定会清除当前设备配对，确定继续？")) return;
   wsSession.close();
   await clearPairing();
   state.roomId = null;

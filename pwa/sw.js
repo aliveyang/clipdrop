@@ -1,4 +1,4 @@
-const CACHE_NAME = "clipdrop-static-v6";
+const CACHE_NAME = "clipdrop-static-v7";
 const STATIC_ASSETS = [
   "/",
   "/index.html",

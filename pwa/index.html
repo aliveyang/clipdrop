@@ -4,7 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="referrer" content="no-referrer" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0c0d10" media="(prefers-color-scheme: dark)" />
     <title>跨端快投</title>
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
@@ -17,79 +19,115 @@
           <span class="dot" id="statusDot" aria-hidden="true"></span>
           <h1>跨端快投</h1>
         </div>
-        <span class="status-text" id="statusText">初始化中…</span>
+        <div class="topbar-right">
+          <span class="status-pill" id="statusText">连接中…</span>
+          <div id="menuWrap" class="menu-wrap hidden">
+            <button
+              id="moreMenuBtn"
+              class="icon-btn"
+              type="button"
+              title="更多操作"
+              aria-label="更多操作"
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+                <circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none" />
+                <circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+            <div id="moreMenu" class="popover-menu hidden" role="menu">
+              <button id="resetPairBtn" class="menu-item danger" type="button" role="menuitem">重新绑定</button>
+            </div>
+          </div>
+        </div>
       </header>
 
-      <section id="pairingPrompt" class="card hidden" aria-live="polite">
+      <section id="pairingPrompt" class="surface pair-card hidden" aria-live="polite">
         <h2>绑定电脑</h2>
-        <p id="pairingReason">
-          请用手机扫描电脑托盘上的配对二维码。如从主屏幕独立应用打开且提示未绑定（iOS 隔离存储），请在下面粘贴完整配对链接或重新扫码一次。
-        </p>
-        <input id="pairingUrlInput" type="url" placeholder="https://.../r/<roomId>#<key>.<token>" autocomplete="off" />
-        <div class="row">
-          <button id="bindBtn" class="btn primary" type="button">绑定</button>
-        </div>
+        <p id="pairingReason" class="pair-hint">扫描电脑端二维码，或粘贴完整配对链接。</p>
+        <label class="sr-only" for="pairingUrlInput">配对链接</label>
+        <input id="pairingUrlInput" class="input mono" type="url" placeholder="粘贴电脑配对链接" autocomplete="off" />
+        <button id="bindBtn" class="btn primary full" type="button">绑定</button>
       </section>
 
-      <section id="incomingOffersCard" class="card offer-card hidden" aria-live="polite">
-        <h2 class="section-title">📥 待接收文件</h2>
-        <ul id="incomingOffersList" class="item-list"></ul>
+      <section id="incomingOffersCard" class="surface section-block hidden" aria-live="polite">
+        <div class="section-head">
+          <h2>待接收文件</h2>
+        </div>
+        <ul id="incomingOffersList" class="row-list"></ul>
       </section>
 
-      <section id="receivedTextsCard" class="card hidden" aria-live="polite">
-        <div class="row-between">
-          <h2 class="section-title">💬 收到的文字</h2>
-          <button id="clearTextsBtn" class="btn link" type="button">清空</button>
+      <section id="composer" class="composer-wrap hidden">
+        <div id="composerBox" class="surface composer">
+          <input id="fileInput" type="file" hidden />
+          <label class="sr-only" for="textInput">发送内容</label>
+          <textarea
+            id="textInput"
+            class="composer-input"
+            rows="4"
+            placeholder="输入文字、语音听写，或粘贴内容…"
+          ></textarea>
+
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <label class="sr-only" for="targetSelect">发送目标</label>
+              <select id="targetSelect" class="select-ghost" title="发送目标">
+                <option value="">全部设备</option>
+              </select>
+              <button id="pasteSendBtn" class="btn ghost sm" type="button" title="粘贴剪贴板并发送">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                </svg>
+                <span>粘贴发</span>
+              </button>
+              <button id="pickFileBtn" class="btn ghost sm" type="button" title="选择图片或文件">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                </svg>
+                <span>文件</span>
+              </button>
+            </div>
+            <button id="sendTextBtn" class="btn primary sm" type="button">发送</button>
+          </div>
+
+          <div class="drop-overlay" aria-hidden="true">
+            <svg class="icon lg" viewBox="0 0 24 24">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" x2="12" y1="3" y2="15" />
+            </svg>
+            <span>松开即分享文件</span>
+          </div>
         </div>
-        <ul id="receivedTextsList" class="item-list"></ul>
-      </section>
 
-      <section id="composer" class="card hidden">
-        <div class="row-between">
-          <label class="target-label" for="targetSelect">发送目标</label>
-          <select id="targetSelect" class="select">
-            <option value="">同房间全部其他设备</option>
-          </select>
-        </div>
-
-        <label class="sr-only" for="textInput">语音或文本内容</label>
-        <textarea
-          id="textInput"
-          rows="6"
-          placeholder="点击这里用输入法语音说话，或直接粘贴文字…"
-          enterkeyhint="send"
-        ></textarea>
-
-        <div class="actions">
-          <button id="sendTextBtn" class="btn primary" type="button">发送文字</button>
-          <button id="pasteSendBtn" class="btn secondary" type="button">粘贴并发送</button>
-          <label class="btn secondary file-btn" for="fileInput">
-            选图 / 文件
-            <input id="fileInput" type="file" hidden />
-          </label>
-        </div>
-
-        <div class="sub-actions">
-          <button id="testSendBtn" class="btn link" type="button">发送测试文本</button>
-          <button id="retryQueueBtn" class="btn link hidden" type="button">补发离线队列 (<span id="queueCount">0</span>)</button>
-          <button id="resetPairBtn" class="btn link danger" type="button">重新绑定</button>
-        </div>
-
-        <div id="progressWrap" class="progress hidden" aria-live="polite">
-          <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
-          <span id="progressText">准备中…</span>
+        <div id="retryQueueBar" class="surface queue-bar hidden" aria-live="polite">
+          <span class="queue-text">有 <span id="queueCount">0</span> 条离线消息待补发</span>
+          <button id="retryQueueBtn" class="btn secondary sm" type="button">立即补发</button>
         </div>
 
         <p id="feedback" class="feedback" aria-live="polite"></p>
       </section>
 
-      <section id="outgoingOffersCard" class="card offer-card hidden" aria-live="polite">
-        <h2 class="section-title">📤 正在分享的文件</h2>
-        <ul id="outgoingOffersList" class="item-list"></ul>
+      <section id="receivedTextsCard" class="surface section-block hidden" aria-live="polite">
+        <div class="section-head">
+          <h2>收到的文字</h2>
+          <button id="clearTextsBtn" class="btn text-muted sm" type="button">清空</button>
+        </div>
+        <ul id="receivedTextsList" class="row-list"></ul>
+      </section>
+
+      <section id="outgoingOffersCard" class="surface section-block hidden" aria-live="polite">
+        <div class="section-head">
+          <h2>正在分享</h2>
+        </div>
+        <ul id="outgoingOffersList" class="row-list"></ul>
       </section>
 
       <footer class="foot">
-        <span id="deviceInfo">零知识端到端加密 · 大文件传输时请保持亮屏</span>
+        <span id="deviceInfo"></span>
       </footer>
     </main>
 
