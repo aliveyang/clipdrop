@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://clipdrop.local/protocol/envelope.schema.json",
+  "title": "ClipDrop Protocol v1 Envelope & Contract",
+  "description": "Frozen M0 wire contract covering RelayEnvelope JSON frames, binary file-chunk HTTP headers, room registration / pcAuthToken auth contract, and decrypted plaintext payloads.",
+  "$defs": {
+    "idRoom": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16,64}$",
+      "description": "128-bit random roomId encoded as unpadded base64url (typically 22 chars)."
+    },
+    "idMsg": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{8,64}$",
+      "description": "Per-transmission message ID (UUIDv4 or base64url) used for replay deduplication and ACK correlation."
+    },
+    "idFile": {
+      "type": "string",
+      "pattern": "^([A-Za-z0-9_-]{8,64}|-)$",
+      "description": "Transfer fileId (use '-' for non-file messages inside canonical AAD)."
+    },
+    "b64urlIv12": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16}$",
+      "description": "12-byte random AES-GCM IV encoded as unpadded base64url (16 chars)."
+    },
+    "b64urlToken256": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$",
+      "description": "256-bit secret encoded as unpadded base64url (43 chars). Used for pcAuthToken and key K."
+    },
+    "unixMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix timestamp in milliseconds."
+    },
+    "canonicalAad": {
+      "type": "string",
+      "pattern": "^v1\\|[A-Za-z0-9_-]{16,64}\\|(text|file-meta|file-chunk)\\|[A-Za-z0-9_-]{8,64}\\|([A-Za-z0-9_-]{8,64}|-)\\|[0-9]+\\|[0-9]+$",
+      "description": "Canonical AES-256-GCM AAD format: v1|<roomId>|<msgType>|<msgId>|<fileId>|<chunkIndex>|<ts>."
+    },
+    "RelayEnvelope": {
+      "title": "RelayEnvelope",
+      "type": "object",
+      "required": ["v", "type", "roomId", "msgId", "ts"],
+      "properties": {
+        "v": { "type": "integer", "const": 1 },
+        "type": {
+          "type": "string",
+          "enum": ["text", "file-meta", "file-chunk", "ping", "pong", "ack", "status"]
+        },
+        "roomId": { "$ref": "#/$defs/idRoom" },
+        "msgId": { "$ref": "#/$defs/idMsg" },
+        "ts": { "$ref": "#/$defs/unixMs" },
+        "deviceId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "iv": { "$ref": "#/$defs/b64urlIv12" },
+        "ciphertext": {
+          "type": "string",
+          "minLength": 22,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "AES-256-GCM ciphertext || 16-byte AuthTag encoded as unpadded base64url."
+        },
+        "chunkIndex": { "type": "integer", "minimum": 0 },
+        "totalChunks": { "type": "integer", "minimum": 1 },
+        "fileId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "status": { "type": "string", "enum": ["online", "offline", "ok", "error"] },
+        "code": { "type": "string", "pattern": "^[A-Z0-9_]{3,40}$" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "text" } } },
+          "then": { "required": ["iv", "ciphertext"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "file-meta" } } },
+          "then": { "required": ["iv", "ciphertext", "fileId"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "file-chunk" } } },
+          "then": { "required": ["iv", "ciphertext", "fileId", "chunkIndex", "totalChunks"] }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "BinaryChunkHeaders": {
+      "title": "BinaryChunkHeaders",
+      "description": "Required HTTP headers for POST /api/send with Content-Type: application/octet-stream (raw AES-256-GCM ciphertext + 16-byte Tag).",
+      "type": "object",
+      "required": [
+        "X-Envelope-Version",
+        "X-Msg-Type",
+        "X-Room-Id",
+        "X-Msg-Id",
+        "X-File-Id",
+        "X-Chunk-Index",
+        "X-Total-Chunks",
+        "X-Ts",
+        "X-IV"
+      ],
+      "properties": {
+        "X-Envelope-Version": { "type": "string", "const": "1" },
+        "X-Msg-Type": { "type": "string", "const": "file-chunk" },
+        "X-Room-Id": { "$ref": "#/$defs/idRoom" },
+        "X-Msg-Id": { "$ref": "#/$defs/idMsg" },
+        "X-File-Id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "X-Chunk-Index": { "type": "string", "pattern": "^[0-9]+$" },
+        "X-Total-Chunks": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+        "X-Ts": { "type": "string", "pattern": "^[0-9]+$" },
+        "X-IV": { "$ref": "#/$defs/b64urlIv12" }
+      },
+      "additionalProperties": true
+    },
+    "RoomRegisterRequest": {
+      "title": "RoomRegisterRequest",
+      "description": "Contract for POST /api/room/register. Client sends X-PC-Auth-Token header (never in QR). Relay stores only SHA-256(pcAuthToken) and verifies /ws/pc upgrades and /api/room/revoke via constant-time comparison.",
+      "type": "object",
+      "required": ["roomId", "deviceId"],
+      "properties": {
+        "roomId": { "$ref": "#/$defs/idRoom" },
+        "deviceId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "additionalProperties": false
+    },
+    "PlaintextText": {
+      "title": "PlaintextText",
+      "type": "object",
+      "required": ["text", "format", "createdTs"],
+      "properties": {
+        "text": { "type": "string" },
+        "format": { "type": "string", "enum": ["plain"] },
+        "createdTs": { "$ref": "#/$defs/unixMs" }
+      },
+      "additionalProperties": false
+    },
+    "PlaintextFileMeta": {
+      "title": "PlaintextFileMeta",
+      "type": "object",
+      "required": ["fileId", "name", "mime", "size", "chunkSize", "totalChunks", "sha256", "createdTs"],
+      "properties": {
+        "fileId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "mime": { "type": "string", "minLength": 1, "maxLength": 127 },
+        "size": { "type": "integer", "minimum": 0 },
+        "chunkSize": { "type": "integer", "minimum": 1 },
+        "totalChunks": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "createdTs": { "$ref": "#/$defs/unixMs" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/RelayEnvelope" }
+  ]
+}

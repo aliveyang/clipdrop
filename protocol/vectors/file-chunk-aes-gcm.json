@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "algorithm": "AES-256-GCM",
+  "keyBase64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "roomId": "AbCdEfGhIjKlMnOpQrStUv",
+  "fileId": "file-demo-0001",
+  "otherFileId": "file-other-9999",
+  "chunkSize": 16,
+  "totalSize": 40,
+  "totalChunks": 3,
+  "arrivalOrder": [
+    2,
+    0,
+    1
+  ],
+  "expectedFullSha256": "de552d8af57d6bec197d3bd1bfbca1dd380d7848590828846d032777bed68922",
+  "expectedFullBase64url": "MDEyMzQ1Njc4OUFCQ0RFRmdoaWprbG1ub3BxcnN0dXZXWFlaLWVuZA",
+  "chunks": [
+    {
+      "chunkIndex": 0,
+      "offset": 0,
+      "msgId": "chunk-msg-0000",
+      "ts": 1735600010000,
+      "ivBase64url": "sLGys7S1tre4uboA",
+      "aad": "v1|AbCdEfGhIjKlMnOpQrStUv|file-chunk|chunk-msg-0000|file-demo-0001|0|1735600010000",
+      "plaintextBase64url": "MDEyMzQ1Njc4OUFCQ0RFRg",
+      "ciphertextBase64url": "MTNd4k7iy13Wzk0AyllkNWIlaR1esDgsp7jzw8Ct6Q0",
+      "headers": {
+        "X-Envelope-Version": "1",
+        "X-Msg-Type": "file-chunk",
+        "X-Room-Id": "AbCdEfGhIjKlMnOpQrStUv",
+        "X-Msg-Id": "chunk-msg-0000",
+        "X-File-Id": "file-demo-0001",
+        "X-Chunk-Index": "0",
+        "X-Total-Chunks": "3",
+        "X-Ts": "1735600010000",
+        "X-IV": "sLGys7S1tre4uboA"
+      }
+    },
+    {
+      "chunkIndex": 1,
+      "offset": 16,
+      "msgId": "chunk-msg-0001",
+      "ts": 1735600010100,
+      "ivBase64url": "sLGys7S1tre4uboB",
+      "aad": "v1|AbCdEfGhIjKlMnOpQrStUv|file-chunk|chunk-msg-0001|file-demo-0001|1|1735600010100",
+      "plaintextBase64url": "Z2hpamtsbW5vcHFyc3R1dg",
+      "ciphertextBase64url": "uu6vRfPKO45fQs3jGsCpEJdReGph9vSIGS0UjH-kw-k",
+      "headers": {
+        "X-Envelope-Version": "1",
+        "X-Msg-Type": "file-chunk",
+        "X-Room-Id": "AbCdEfGhIjKlMnOpQrStUv",
+        "X-Msg-Id": "chunk-msg-0001",
+        "X-File-Id": "file-demo-0001",
+        "X-Chunk-Index": "1",
+        "X-Total-Chunks": "3",
+        "X-Ts": "1735600010100",
+        "X-IV": "sLGys7S1tre4uboB"
+      }
+    },
+    {
+      "chunkIndex": 2,
+      "offset": 32,
+      "msgId": "chunk-msg-0002",
+      "ts": 1735600010200,
+      "ivBase64url": "sLGys7S1tre4uboC",
+      "aad": "v1|AbCdEfGhIjKlMnOpQrStUv|file-chunk|chunk-msg-0002|file-demo-0001|2|1735600010200",
+      "plaintextBase64url": "V1hZWi1lbmQ",
+      "ciphertextBase64url": "cWytLCcwtqCU3nuxoXQwJ4KgbNALVCaY",
+      "headers": {
+        "X-Envelope-Version": "1",
+        "X-Msg-Type": "file-chunk",
+        "X-Room-Id": "AbCdEfGhIjKlMnOpQrStUv",
+        "X-Msg-Id": "chunk-msg-0002",
+        "X-File-Id": "file-demo-0001",
+        "X-Chunk-Index": "2",
+        "X-Total-Chunks": "3",
+        "X-Ts": "1735600010200",
+        "X-IV": "sLGys7S1tre4uboC"
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "wrong_fileId_cross_file_swap",
+      "reason": "Chunk 1 decrypted with AAD referencing another fileId",
+      "chunkIndex": 1,
+      "overrideFileId": "file-other-9999"
+    },
+    {
+      "name": "truncated_chunk_ciphertext",
+      "reason": "Last 4 bytes removed from chunk 0 ciphertext+tag",
+      "chunkIndex": 0,
+      "truncateBytes": 4
+    },
+    {
+      "name": "corrupted_chunk_byte",
+      "reason": "Flipped byte in chunk 2 ciphertext",
+      "chunkIndex": 2,
+      "flipByte": 0
+    }
+  ]
+}

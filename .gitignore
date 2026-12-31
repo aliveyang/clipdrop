@@ -1,0 +1,30 @@
+# Binaries & build output
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+clipdrop-linux-amd64
+clipdrop-windows-amd64.exe
+
+# Node / Cloudflare Workers
+node_modules/
+.wrangler/
+.dev.vars
+npm-debug.log*
+
+# Local secrets & runtime configs
+.env
+.env.*
+config.json
+*.local.json
+
+# Temp files & partial transfers
+*.part
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Go
+*.test
+*.out

@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "algorithm": "AES-256-GCM",
+  "aadTemplate": "v1|<roomId>|<msgType>|<msgId>|<fileId>|<chunkIndex>|<ts>",
+  "keyBase64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "wrongKeyBase64url": "_wECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "positive": [
+    {
+      "name": "utf8_emoji_multiline_text",
+      "roomId": "AbCdEfGhIjKlMnOpQrStUv",
+      "msgType": "text",
+      "msgId": "msg-text-0001-uuid",
+      "fileId": "-",
+      "chunkIndex": 0,
+      "ts": 1735600000000,
+      "ivBase64url": "oKGio6Slpqeoqaqr",
+      "aad": "v1|AbCdEfGhIjKlMnOpQrStUv|text|msg-text-0001-uuid|-|0|1735600000000",
+      "plaintextJson": "{\"text\":\"测试语音快投🚀\\nLine 2: hello world\",\"format\":\"plain\",\"createdTs\":1735599990000}",
+      "ciphertextBase64url": "nToISD2_IIVAgzJY79VVNt8BsI8hUv3HeoSzduAx9V28Oi6RygJhB3_0YaRlFaOOKGkqLED8OBguLGY_0FK_ksTQ5AZeh8jCl5CaefurqO6-KZGV8vKsT9dMB6OBqn2k8umjVCnKbu6_QJff4T6qVA0"
+    }
+  ],
+  "negative": [
+    {
+      "name": "tampered_ciphertext_byte",
+      "reason": "Flipped first byte of ciphertext",
+      "source": "utf8_emoji_multiline_text",
+      "mutate": "flip_ciphertext_byte_0"
+    },
+    {
+      "name": "tampered_aad_msgId",
+      "reason": "AAD uses wrong msgId",
+      "source": "utf8_emoji_multiline_text",
+      "override": {
+        "msgId": "msg-text-9999-uuid"
+      }
+    },
+    {
+      "name": "tampered_aad_fileId",
+      "reason": "AAD uses non-dash fileId for text message",
+      "source": "utf8_emoji_multiline_text",
+      "override": {
+        "fileId": "file_evil_12345"
+      }
+    },
+    {
+      "name": "tampered_aad_ts",
+      "reason": "Relay modified transport ts outside AAD",
+      "source": "utf8_emoji_multiline_text",
+      "override": {
+        "ts": 1735600600000
+      }
+    },
+    {
+      "name": "wrong_key",
+      "reason": "Decrypted with a different 256-bit key",
+      "source": "utf8_emoji_multiline_text",
+      "useWrongKey": true
+    }
+  ]
+}

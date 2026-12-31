@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "codes": [
+    {
+      "code": "ROOM_NOT_FOUND",
+      "httpStatus": 404,
+      "scope": "relay",
+      "description": "Room does not exist or has been revoked.",
+      "clientAction": "Prompt user to re-scan the pairing QR code."
+    },
+    {
+      "code": "UNAUTHORIZED",
+      "httpStatus": 403,
+      "scope": "relay",
+      "description": "Missing or invalid X-PC-Auth-Token on /api/room/register (existing room), /ws/pc, or /api/room/revoke.",
+      "clientAction": "Stop reconnect loop and prompt user to verify config or reset pairing."
+    },
+    {
+      "code": "DEVICE_OFFLINE",
+      "httpStatus": 409,
+      "scope": "relay",
+      "description": "No online desktop clients are currently connected in the room.",
+      "clientAction": "Keep composer input intact and allow retry (Phase 2: enqueue to IndexedDB)."
+    },
+    {
+      "code": "PAYLOAD_TOO_LARGE",
+      "httpStatus": 413,
+      "scope": "relay",
+      "description": "Text message or file chunk/file exceeds configured limit.",
+      "clientAction": "Show active size limit to user."
+    },
+    {
+      "code": "RATE_LIMITED",
+      "httpStatus": 429,
+      "scope": "relay",
+      "description": "Per-room token bucket, per-IP registration limit, or global daily circuit breaker triggered.",
+      "clientAction": "Back off for Retry-After seconds before retrying."
+    },
+    {
+      "code": "INVALID_ENVELOPE",
+      "httpStatus": 400,
+      "scope": "relay",
+      "description": "Missing or malformed envelope JSON fields or binary chunk HTTP headers.",
+      "clientAction": "Prompt user to refresh the PWA."
+    },
+    {
+      "code": "DECRYPT_FAILED",
+      "httpStatus": null,
+      "scope": "desktop",
+      "description": "AES-256-GCM tag or canonical AAD verification failed (wrong key, wrong fileId, tampered ts/ciphertext).",
+      "clientAction": "Drop packet, increment warning counter, do not touch clipboard or disk."
+    },
+    {
+      "code": "CLIPBOARD_ERROR",
+      "httpStatus": null,
+      "scope": "desktop",
+      "description": "System clipboard write failed (e.g., missing wl-clipboard on Wayland).",
+      "clientAction": "Show tray warning; only buffer into lockqueue on confirmed WTS_SESSION_LOCK event."
+    }
+  ]
+}
