@@ -23,12 +23,47 @@
     }
   ],
   "share_target": {
-    "action": "/",
-    "method": "GET",
+    "action": "./share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
     "params": {
-      "title": "shared_title",
-      "text": "shared_text",
-      "url": "shared_url"
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "files",
+          "accept": ["*/*"]
+        }
+      ]
     }
-  }
+  },
+  "shortcuts": [
+    {
+      "name": "发剪贴板/文本",
+      "short_name": "发文本",
+      "description": "打开输入框发送文字或语音内容",
+      "url": "/?action=text",
+      "icons": [
+        {
+          "src": "/icons/icon.svg",
+          "sizes": "any",
+          "type": "image/svg+xml"
+        }
+      ]
+    },
+    {
+      "name": "发文件",
+      "short_name": "发文件",
+      "description": "选择本地文件或图片发送到电脑",
+      "url": "/?action=file",
+      "icons": [
+        {
+          "src": "/icons/icon.svg",
+          "sizes": "any",
+          "type": "image/svg+xml"
+        }
+      ]
+    }
+  ]
 }

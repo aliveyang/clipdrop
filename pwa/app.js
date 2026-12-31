@@ -10,6 +10,7 @@ import {
   randomId
 } from "./crypto.js";
 import { createReceiveSink, supportsOpfsStreaming } from "./file-sink.js";
+import { consumePendingShare, formatSharedText } from "./share-target.js";
 import { sha256BlobStream } from "./sha256.js";
 import {
   clearPairing,
@@ -643,11 +644,41 @@ async function initPairing() {
   );
 
   const sp = new URLSearchParams(window.location.search);
-  const sharedParts = [sp.get("shared_title"), sp.get("shared_text"), sp.get("shared_url")].filter(Boolean);
-  if (sharedParts.length > 0) {
-    $("textInput").value = sharedParts.join("\n");
+  const hasSharedFlag = sp.get("shared") === "1";
+  const actionParam = sp.get("action") || "";
+  const pendingShare = hasSharedFlag ? await consumePendingShare() : null;
+  const fallbackText = formatSharedText({
+    title: sp.get("shared_title") || "",
+    text: sp.get("shared_text") || "",
+    url: sp.get("shared_url") || ""
+  });
+
+  if (pendingShare) {
+    if (pendingShare.text) {
+      $("textInput").value = pendingShare.text;
+    }
+    if (pendingShare.files.length > 0) {
+      const file = pendingShare.files[0];
+      setFeedback(`已载入分享文件：${file.name || "文件"}`, "ok");
+      // Defer slightly so WS connects before sending the encrypted file-offer
+      setTimeout(() => handleFileSelect(file), 600);
+    } else if (pendingShare.text) {
+      setFeedback("已载入分享内容，点「发送」即可投递", "ok");
+    }
+    window.history.replaceState(null, "", `/r/${state.roomId}`);
+  } else if (fallbackText) {
+    $("textInput").value = fallbackText;
     window.history.replaceState(null, "", `/r/${state.roomId}`);
     setFeedback("已载入分享内容，点「发送」即可投递", "ok");
+  } else if (hasSharedFlag) {
+    window.history.replaceState(null, "", `/r/${state.roomId}`);
+  }
+
+  if (actionParam === "file") {
+    window.history.replaceState(null, "", `/r/${state.roomId}`);
+    setFeedback("点「文件」选择要发送的内容", "ok");
+  } else if (actionParam === "text") {
+    window.history.replaceState(null, "", `/r/${state.roomId}`);
   }
   $("textInput").focus();
 }
