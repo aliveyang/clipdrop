@@ -25,17 +25,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "20"
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
 
       - name: Verify M0 crypto & filename sanitization vectors
         run: |
@@ -52,12 +53,13 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
 
       - name: Run unit tests (native amd64)
         if: matrix.arch == 'amd64'
@@ -85,7 +87,7 @@ jobs:
           if ($p.ExitCode -ne 0 -or -not ($ver -match "clipdrop")) { exit 1 }
 
       - name: Upload Windows ${{ matrix.arch }} artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: clipdrop-windows-${{ matrix.arch }}
           path: dist/clipdrop-windows-${{ matrix.arch }}.exe
@@ -100,12 +102,13 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
 
       - name: Go vet & unit tests (native amd64)
         if: matrix.arch == 'amd64'
@@ -127,7 +130,7 @@ jobs:
         run: ./dist/clipdrop-linux-amd64 --version
 
       - name: Upload Linux ${{ matrix.arch }} artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: clipdrop-linux-${{ matrix.arch }}
           path: dist/clipdrop-linux-${{ matrix.arch }}
@@ -135,19 +138,20 @@ jobs:
 
   build-macos:
     name: macOS (${{ matrix.arch }})
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
         arch: [arm64, amd64]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
 
       - name: Go vet & unit tests (native arm64 CGO + race)
         if: matrix.arch == 'arm64'
@@ -208,7 +212,7 @@ jobs:
           fi
 
       - name: Upload macOS ${{ matrix.arch }} artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: clipdrop-macos-${{ matrix.arch }}
           path: |
@@ -224,7 +228,7 @@ jobs:
     needs: [verify-vectors, build-windows, build-linux, build-macos]
     steps:
       - name: Download all split platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -239,7 +243,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload SHA256SUMS.txt
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
           path: release-assets/SHA256SUMS.txt

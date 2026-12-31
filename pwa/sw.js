@@ -1,4 +1,4 @@
-const CACHE_NAME = "clipdrop-static-v7";
+const CACHE_NAME = "clipdrop-static-v8";
 const STATIC_ASSETS = [
   "/",
   "/index.html",
@@ -12,7 +12,8 @@ const STATIC_ASSETS = [
   "/transport.js",
   "/ui.js",
   "/manifest.json",
-  "/icons/icon.svg"
+  "/icons/icon.svg",
+  "/icons/icon-maskable.svg"
 ];
 
 self.addEventListener("install", (event) => {

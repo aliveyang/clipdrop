@@ -1,8 +1,8 @@
 //go:build ignore
 
 // gen-macos-icon renders a 1024x1024 Apple-HIG-compliant macOS app icon PNG
-// (continuous superellipse squircle with ~10% outer margin, sky-blue gradient,
-// subtle highlight/shadow, and crisp SF-Symbols-style drop-into-tray glyph).
+// (continuous superellipse squircle with ~10% outer margin, azure-sky gradient,
+// subtle depth, and ClipDrop's minimalist clipboard + drop-arrow mark).
 package main
 
 import (
@@ -34,8 +34,8 @@ func lerp(a, b, t float64) float64 {
 	return a + (b-a)*t
 }
 
-// insideSquircle checks membership in Apple-like superellipse centered at (cx, cy)
-// with half-size r and exponent n (~5.0 matches macOS Big Sur–Sequoia squircle curvature).
+// insideSquircle checks membership in an Apple-like superellipse centered at (cx, cy)
+// with half-size r and exponent n (~5.0 matches macOS squircle curvature).
 func insideSquircle(x, y, cx, cy, r, n float64) bool {
 	dx := math.Abs(x-cx) / r
 	dy := math.Abs(y-cy) / r
@@ -43,6 +43,18 @@ func insideSquircle(x, y, cx, cy, r, n float64) bool {
 		return false
 	}
 	return math.Pow(dx, n)+math.Pow(dy, n) <= 1.0
+}
+
+// sdRoundedBox returns the signed distance from (px, py) to an axis-aligned
+// rounded rectangle centered at (cx, cy) with half-extents (hx, hy) and corner radius r.
+func sdRoundedBox(px, py, cx, cy, hx, hy, r float64) float64 {
+	qx := math.Abs(px-cx) - (hx - r)
+	qy := math.Abs(py-cy) - (hy - r)
+	outX := math.Max(qx, 0)
+	outY := math.Max(qy, 0)
+	outside := math.Hypot(outX, outY)
+	inside := math.Min(math.Max(qx, qy), 0)
+	return outside + inside - r
 }
 
 // distToSegment returns Euclidean distance from point (px, py) to segment (ax, ay)-(bx, by).
@@ -61,67 +73,48 @@ func distToSegment(px, py, ax, ay, bx, by float64) float64 {
 	return math.Hypot(px-(ax+t*vx), py-(ay+t*vy))
 }
 
-// distToArc returns Euclidean distance from (px, py) to the circular arc centered at (cx, cy)
-// with radius R spanning angles [a0, a1] radians.
-func distToArc(px, py, cx, cy, R, a0, a1 float64) float64 {
-	ang := math.Atan2(py-cy, px-cx)
-	if ang < 0 {
-		ang += 2 * math.Pi
-	}
-	if ang >= a0 && ang <= a1 {
-		return math.Abs(math.Hypot(px-cx, py-cy) - R)
-	}
-	d0 := math.Hypot(px-(cx+R*math.Cos(a0)), py-(cy+R*math.Sin(a0)))
-	d1 := math.Hypot(px-(cx+R*math.Cos(a1)), py-(cy+R*math.Sin(a1)))
-	if d0 < d1 {
-		return d0
-	}
-	return d1
-}
-
-func insideGlyph(x, y float64) bool {
-	const strokeR = 34.0
-
-	// 1. Vertical arrow shaft with symmetrical rounded caps
-	if distToSegment(x, y, 512, 260, 512, 566) <= strokeR {
+// insideDropArrow returns true if (x, y) is inside the negative-space downward drop arrow.
+func insideDropArrow(x, y float64) bool {
+	const strokeR = 36.0
+	// Vertical shaft
+	if distToSegment(x, y, 512, 422, 512, 650) <= strokeR {
 		return true
 	}
-	// 2. Crisp V-chevron downward arrowhead with rounded tips
-	if distToSegment(x, y, 368, 444, 512, 588) <= strokeR {
+	// Crisp 90-degree downward V-chevron
+	if distToSegment(x, y, 398, 548, 512, 662) <= strokeR {
 		return true
 	}
-	if distToSegment(x, y, 656, 444, 512, 588) <= strokeR {
-		return true
-	}
-	// 3. Symmetrical SF-Symbols-style U-shaped receiver tray:
-	//    left vertical arm -> smooth bottom-left quarter-circle elbow ->
-	//    horizontal bottom bar -> smooth bottom-right elbow -> right vertical arm.
-	//    All ends have uniform strokeR (34px) rounded caps with zero sharp corners.
-	const (
-		leftX   = 298.0
-		rightX  = 726.0
-		topY    = 588.0
-		botY    = 726.0
-		elbowR  = 56.0
-	)
-	if distToSegment(x, y, leftX, topY, leftX, botY-elbowR) <= strokeR {
-		return true
-	}
-	if distToSegment(x, y, rightX, topY, rightX, botY-elbowR) <= strokeR {
-		return true
-	}
-	if distToSegment(x, y, leftX+elbowR, botY, rightX-elbowR, botY) <= strokeR {
-		return true
-	}
-	// Bottom-left arc: center (leftX+elbowR, botY-elbowR), angles [pi/2, pi]
-	if distToArc(x, y, leftX+elbowR, botY-elbowR, elbowR, 0.5*math.Pi, math.Pi) <= strokeR {
-		return true
-	}
-	// Bottom-right arc: center (rightX-elbowR, botY-elbowR), angles [0, pi/2]
-	if distToArc(x, y, rightX-elbowR, botY-elbowR, elbowR, 0, 0.5*math.Pi) <= strokeR {
+	if distToSegment(x, y, 626, 548, 512, 662) <= strokeR {
 		return true
 	}
 	return false
+}
+
+// insideGlyph evaluates ClipDrop's unified mark:
+// a crisp rounded clipboard with a recessed top binder clip pill and a
+// bold negative-space downward drop arrow punched through the center.
+func insideGlyph(x, y float64) bool {
+	// 1. Top binder clip pill (centered at x=512, y=260, size 204x72, full stadium radius 36)
+	if sdRoundedBox(x, y, 512, 260, 102, 36, 36) <= 0 {
+		return true
+	}
+
+	// 2. Main clipboard body (centered at x=512, y=534, size 444x508, radius 76)
+	if sdRoundedBox(x, y, 512, 534, 222, 254, 76) > 0 {
+		return false
+	}
+
+	// 3. Recessed cradle cutout separating the top clip pill cleanly from the board
+	if sdRoundedBox(x, y, 512, 272, 134, 62, 60) <= 0 {
+		return false
+	}
+
+	// 4. Negative-space downward drop arrow in the optical center of the board
+	if insideDropArrow(x, y) {
+		return false
+	}
+
+	return true
 }
 
 func sample(x, y float64) (r, g, b, a float64) {
@@ -137,7 +130,7 @@ func sample(x, y float64) (r, g, b, a float64) {
 		dx := math.Abs(x-cx) / (radius + 18)
 		dy := math.Abs(y-16-cy) / (radius + 18)
 		d := math.Pow(dx, exp) + math.Pow(dy, exp)
-		sa := clamp01((1.0-d)*1.8) * 0.22
+		sa := clamp01((1.0-d)*1.8) * 0.20
 		return 0, 0, 0, sa
 	}
 
@@ -145,28 +138,38 @@ func sample(x, y float64) (r, g, b, a float64) {
 		return 0, 0, 0, 0
 	}
 
-	// Vertical sky-blue gradient (#38bdf8 top -> #0284c7 bottom)
-	t := clamp01((y - (cy - radius)) / (2 * radius))
-	br := lerp(56, 2, t) / 255.0
-	bg := lerp(189, 132, t) / 255.0
-	bb := lerp(248, 199, t) / 255.0
+	// Clean diagonal azure gradient (#38bdf8 top-left -> #0ea5e9 mid -> #2563eb bottom-right)
+	t := clamp01(((x - (cx - radius)) * 0.35 + (y - (cy - radius)) * 0.65) / (2 * radius))
+	var br, bg, bb float64
+	if t < 0.5 {
+		u := t * 2.0
+		br = lerp(56, 14, u) / 255.0
+		bg = lerp(189, 165, u) / 255.0
+		bb = lerp(248, 233, u) / 255.0
+	} else {
+		u := (t - 0.5) * 2.0
+		br = lerp(14, 37, u) / 255.0
+		bg = lerp(165, 99, u) / 255.0
+		bb = lerp(233, 235, u) / 255.0
+	}
 
-	// Subtle top inner glass highlight
-	if t < 0.35 {
-		hl := (1.0 - t/0.35) * 0.12
+	// Restrained top inner glass sheen
+	vy := clamp01((y - (cy - radius)) / (2 * radius))
+	if vy < 0.32 {
+		hl := (1.0 - vy/0.32) * 0.10
 		br = clamp01(br + hl)
 		bg = clamp01(bg + hl)
 		bb = clamp01(bb + hl)
 	}
 
-	// Subtle glyph drop shadow for depth
-	if insideGlyph(x, y-14) && !insideGlyph(x, y) {
-		br *= 0.80
-		bg *= 0.80
-		bb *= 0.80
+	// Subtle elevation shadow beneath the clipboard mark
+	if insideGlyph(x, y-12) && !insideGlyph(x, y) {
+		br *= 0.84
+		bg *= 0.84
+		bb *= 0.84
 	}
 
-	// Crisp pure white foreground glyph
+	// Pure white foreground mark
 	if insideGlyph(x, y) {
 		return 1.0, 1.0, 1.0, 1.0
 	}
