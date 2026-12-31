@@ -195,8 +195,15 @@ func (c *Client) sendAck(ws *WSConn, msgID, status, code string) {
 }
 
 func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
+	c.handleTextPayload(payload, ws, func(msgID, status, code string) {
+		c.sendAck(ws, msgID, status, code)
+	})
+}
+
+func (c *Client) handleTextPayload(payload []byte, ws *WSConn, ack func(msgID, status, code string)) {
 	var env protocol.Envelope
 	if err := json.Unmarshal(payload, &env); err != nil {
+		ack("", "error", "INVALID_ENVELOPE")
 		return
 	}
 	if env.Type == "pong" || env.Type == "status" {
@@ -210,22 +217,22 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 	}
 	_, roomID, _, _, _, _, key := c.snapshotAuth()
 	if err := protocol.ValidateEnvelope(&env); err != nil || env.RoomID != roomID {
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
 	if err := c.replay.Check(env.MsgID, env.Ts, time.Now()); err != nil {
-		c.sendAck(ws, env.MsgID, "error", "REPLAY_OR_EXPIRED")
+		ack(env.MsgID, "error", "REPLAY_OR_EXPIRED")
 		return
 	}
 
 	iv, err := protocol.DecodeIV(env.IV)
 	if err != nil {
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
 	ct, err := protocol.DecodeCiphertext(env.Ciphertext)
 	if err != nil {
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
 	fileID := env.FileID
@@ -236,7 +243,7 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 	plain, err := protocol.DecryptGCM(key, iv, ct, aad)
 	if err != nil {
 		log.Printf("DECRYPT_FAILED msgId=%s type=%s", env.MsgID, env.Type)
-		c.sendAck(ws, env.MsgID, "error", "DECRYPT_FAILED")
+		ack(env.MsgID, "error", "DECRYPT_FAILED")
 		return
 	}
 
@@ -244,7 +251,7 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 	case "text":
 		var pt protocol.PlaintextText
 		if err := json.Unmarshal(plain, &pt); err != nil {
-			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			ack(env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
 		c.recordHistory(HistoryItem{
@@ -256,39 +263,39 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 			Timestamp: pt.CreatedTs,
 		})
 		if c.IsDND() {
-			c.sendAck(ws, env.MsgID, "ok", "")
+			ack(env.MsgID, "ok", "")
 			return
 		}
 		if c.clip.IsLocked() {
 			c.mu.Lock()
 			c.lockBuf = append(c.lockBuf, pt.Text)
 			c.mu.Unlock()
-			c.sendAck(ws, env.MsgID, "locked", "")
+			ack(env.MsgID, "locked", "")
 			return
 		}
 		if err := c.clip.WriteText(pt.Text); err != nil {
 			log.Printf("CLIPBOARD_ERROR: %v", err)
-			c.sendAck(ws, env.MsgID, "error", "CLIPBOARD_ERROR")
+			ack(env.MsgID, "error", "CLIPBOARD_ERROR")
 			return
 		}
 		if c.OnText != nil {
 			c.OnText(pt.Text, pt.CreatedTs)
 		}
-		c.sendAck(ws, env.MsgID, "ok", "")
+		ack(env.MsgID, "ok", "")
 
 	case "file-offer":
 		var offer protocol.PlaintextFileOffer
 		if err := json.Unmarshal(plain, &offer); err != nil || !protocol.IsValidFileID(offer.FileID) {
-			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			ack(env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
 		c.handleIncomingOffer(&env, offer)
-		c.sendAck(ws, env.MsgID, "ok", "")
+		ack(env.MsgID, "ok", "")
 
 	case "file-accept":
 		var acc protocol.PlaintextFileAccept
 		if err := json.Unmarshal(plain, &acc); err != nil || !protocol.IsValidFileID(acc.FileID) {
-			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			ack(env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
 		c.handleFileAccept(ws, &env, acc)
@@ -296,22 +303,22 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 	case "file-cancel":
 		var cancelMsg protocol.PlaintextFileCancel
 		if err := json.Unmarshal(plain, &cancelMsg); err != nil || !protocol.IsValidFileID(cancelMsg.FileID) {
-			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			ack(env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
 		c.handleIncomingCancel(cancelMsg.FileID, "发送端已取消分享")
-		c.sendAck(ws, env.MsgID, "ok", "")
+		ack(env.MsgID, "ok", "")
 
 	case "file-meta":
 		var meta protocol.PlaintextFileMeta
 		if err := json.Unmarshal(plain, &meta); err != nil {
-			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			ack(env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
 		c.handleFileMeta(ws, &env, meta)
 
 	case "file-chunk":
-		c.processDecryptedChunk(ws, &env, plain)
+		c.processDecryptedChunkWithAck(ack, &env, plain)
 	}
 }
 
@@ -321,43 +328,55 @@ func (c *Client) handleBinaryFrame(ws *WSConn, payload []byte) {
 		return
 	}
 	_, roomID, _, _, _, _, key := c.snapshotAuth()
+	c.handleBinaryPayload(env, ct, roomID, key, func(msgID, status, code string) {
+		c.sendAck(ws, msgID, status, code)
+	})
+}
+
+func (c *Client) handleBinaryPayload(env *protocol.Envelope, ct []byte, roomID string, key []byte, ack func(msgID, status, code string)) {
 	if env.RoomID != roomID {
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
 	if err := c.replay.Check(env.MsgID, env.Ts, time.Now()); err != nil {
-		c.sendAck(ws, env.MsgID, "error", "REPLAY_OR_EXPIRED")
+		ack(env.MsgID, "error", "REPLAY_OR_EXPIRED")
 		return
 	}
 	iv, err := protocol.DecodeIV(env.IV)
 	if err != nil {
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
 	aad := protocol.MakeAAD(env.RoomID, env.Type, env.MsgID, env.FileID, env.ChunkIndex, env.Ts)
 	plain, err := protocol.DecryptGCM(key, iv, ct, aad)
 	if err != nil {
 		log.Printf("DECRYPT_FAILED chunk fileId=%s idx=%d", env.FileID, env.ChunkIndex)
-		c.sendAck(ws, env.MsgID, "error", "DECRYPT_FAILED")
+		ack(env.MsgID, "error", "DECRYPT_FAILED")
 		return
 	}
-	c.processDecryptedChunk(ws, env, plain)
+	c.processDecryptedChunkWithAck(ack, env, plain)
 }
 
 func (c *Client) processDecryptedChunk(ws *WSConn, env *protocol.Envelope, plain []byte) {
+	c.processDecryptedChunkWithAck(func(msgID, status, code string) {
+		c.sendAck(ws, msgID, status, code)
+	}, env, plain)
+}
+
+func (c *Client) processDecryptedChunkWithAck(ack func(msgID, status, code string), env *protocol.Envelope, plain []byte) {
 	c.mu.RLock()
 	offer, ok := c.incomingOffers[env.FileID]
 	accepted := ok && isAcceptableState(offer.Status)
 	c.mu.RUnlock()
 	if !accepted {
-		c.sendAck(ws, env.MsgID, "error", "NOT_ACCEPTED")
+		ack(env.MsgID, "error", "NOT_ACCEPTED")
 		return
 	}
 	done, finalPath, err := c.xfer.WriteChunk(env.FileID, env.ChunkIndex, plain)
 	if err != nil {
 		log.Printf("TRANSFER_ERROR fileId=%s idx=%d: %v", env.FileID, env.ChunkIndex, err)
 		c.handleIncomingCancel(env.FileID, "文件校验或写入失败")
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
 	gotCount := c.xfer.ReceivedCount(env.FileID)
@@ -401,5 +420,5 @@ func (c *Client) processDecryptedChunk(ws *WSConn, env *protocol.Envelope, plain
 			c.OnFile(finalPath, protocol.PlaintextFileMeta{FileID: env.FileID, Name: fileName})
 		}
 	}
-	c.sendAck(ws, env.MsgID, "ok", "")
+	ack(env.MsgID, "ok", "")
 }

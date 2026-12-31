@@ -103,6 +103,8 @@ type Client struct {
 
 	mu             sync.RWMutex
 	activeWS       *WSConn
+	lanSrv         *http.Server
+	lanAddr        string
 	reconnect      chan struct{}
 	status         string
 	dnd            bool
@@ -378,6 +380,7 @@ func (c *Client) SendClipboard(ctx context.Context, targetDeviceID string) (*Sen
 }
 
 func (c *Client) Close() {
+	c.StopLANServer()
 	c.abortAllActiveOutgoingOnDisconnect()
 	c.abortAllActiveIncomingOnDisconnect()
 }

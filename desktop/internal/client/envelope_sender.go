@@ -105,6 +105,9 @@ func (c *Client) postJSONEnvelope(ctx context.Context, relayURL, token string, e
 	if err != nil {
 		return nil, err
 	}
+	if res, ok := c.trySendLANJSON(ctx, env.TargetDeviceID, token, raw); ok {
+		return res, nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, relayURL+"/api/send", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
@@ -123,6 +126,10 @@ func (c *Client) postBinaryChunk(
 	ts int64,
 	iv, ct []byte,
 ) (*SendResult, error) {
+	ivB64 := base64.RawURLEncoding.EncodeToString(iv)
+	if res, ok := c.trySendLANBinaryChunk(ctx, targetDeviceID, token, roomID, deviceID, msgID, fileID, chunkIndex, totalChunks, ts, ivB64, ct); ok {
+		return res, nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, relayURL+"/api/send", bytes.NewReader(ct))
 	if err != nil {
 		return nil, err
@@ -139,7 +146,7 @@ func (c *Client) postBinaryChunk(
 	req.Header.Set("X-Chunk-Index", strconv.Itoa(chunkIndex))
 	req.Header.Set("X-Total-Chunks", strconv.Itoa(totalChunks))
 	req.Header.Set("X-Ts", strconv.FormatInt(ts, 10))
-	req.Header.Set("X-IV", base64.RawURLEncoding.EncodeToString(iv))
+	req.Header.Set("X-IV", ivB64)
 	if deviceID != "" {
 		req.Header.Set("X-Device-Id", deviceID)
 	}

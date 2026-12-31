@@ -23,6 +23,7 @@ type Config struct {
 	Cache     Cache     `json:"cache"`
 	Startup   Startup   `json:"startup"`
 	Update    Update    `json:"update"`
+	LAN       LAN       `json:"lan,omitempty"`
 }
 
 type Device struct {
@@ -65,6 +66,12 @@ type Startup struct {
 
 type Update struct {
 	Mode string `json:"mode"`
+}
+
+type LAN struct {
+	Enabled       bool              `json:"enabled,omitempty"`
+	Listen        string            `json:"listen,omitempty"`
+	PeerEndpoints map[string]string `json:"peerEndpoints,omitempty"`
 }
 
 func randomB64URL(n int) (string, error) {

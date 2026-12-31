@@ -49,3 +49,11 @@
 - `node --test relay/worker/test/room-do.test.mjs`
 - `cd desktop && go vet ./... && go test ./...`
 - Record actual test results below upon completion.
+
+## Verification Results
+- `node --check` on modified JS files (`pwa/sw.js`, `pwa/share-target.js`, `pwa/app.js`): **pass**
+- `node scripts/verify-vectors.mjs`: **30/30 passed**
+- `node scripts/test-pwa-fsm.mjs`: **6/6 passed**
+- `node --test scripts/test-share-target.mjs`: **3/3 passed**
+- `node --test relay/worker/test/room-do.test.mjs`: **5/5 passed**
+- `cd desktop && go vet ./... && go test ./...`: **pass** (including `TestLANAuthRejectsMissingOrWrongToken`, `TestLANDirectTextAndBinaryChunkDelivery`, `TestLANUnreachableFallsBackToRelay`)

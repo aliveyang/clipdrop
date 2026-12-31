@@ -44,6 +44,8 @@ func run() error {
 		flagNoClipboard = flag.Bool("no-clipboard", false, "disable real OS clipboard writes (safe test mode)")
 		flagPrintQR     = flag.Bool("print-qr", false, "print pairing URL once and exit")
 		flagRevoke      = flag.Bool("revoke", false, "revoke current room on relay and exit")
+		flagLANEnabled  = flag.Bool("lan-enabled", false, "enable opt-in authenticated LAN direct HTTP server (default off)")
+		flagLANListen   = flag.String("lan-listen", "", "listen address for LAN direct HTTP server (e.g. :0 or 0.0.0.0:41980)")
 	)
 	flag.Parse()
 
@@ -114,6 +116,19 @@ func run() error {
 		return fmt.Errorf("client init error: %w", err)
 	}
 	defer cli.Close()
+
+	if cfg.LAN.Enabled || *flagLANEnabled {
+		lanAddr := *flagLANListen
+		if lanAddr == "" {
+			lanAddr = cfg.LAN.Listen
+		}
+		if bound, lanErr := cli.StartLANServer(lanAddr); lanErr != nil {
+			log.Printf("LAN server start failed (continuing relay-only): %v", lanErr)
+		} else {
+			log.Printf("LAN direct HTTP listening on %s", bound)
+			defer cli.StopLANServer()
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
