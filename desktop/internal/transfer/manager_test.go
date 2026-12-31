@@ -36,6 +36,7 @@ func TestManagerSafetyLimitsAndOutOfOrderAssembly(t *testing.T) {
 		Size:        2 * 1024 * 1024,
 		ChunkSize:   1024,
 		TotalChunks: 2048,
+		SHA256:      "0000000000000000000000000000000000000000000000000000000000000000",
 	}); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("expected ErrLimitExceeded, got %v", err)
 	}

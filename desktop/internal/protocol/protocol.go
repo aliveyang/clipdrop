@@ -26,6 +26,8 @@ const (
 
 func IsValidFileID(id string) bool { return reFileID.MatchString(id) }
 
+func IsValidSHA256Hex(s string) bool { return reSHA256Hex.MatchString(s) }
+
 var (
 	ErrInvalidEnvelope = errors.New("INVALID_ENVELOPE")
 	ErrDecryptFailed   = errors.New("DECRYPT_FAILED")
@@ -34,6 +36,7 @@ var (
 	reRoomID        = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 	reMsgID         = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 	reFileID        = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
+	reSHA256Hex     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	reCtrlAndBidi   = regexp.MustCompile("[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 	reWinIllegal    = regexp.MustCompile(`[<>:"/\\|?*]`)
 	reWinReserved   = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$`)
@@ -248,9 +251,11 @@ func SanitizeFilename(input string, existing map[string]bool) string {
 
 // ReplayGuard enforces a ±5min transport timestamp window and msgId deduplication.
 type ReplayGuard struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
-	skew time.Duration
+	mu        sync.Mutex
+	seen      map[string]time.Time
+	skew      time.Duration
+	lastClean time.Time
+	ops       int
 }
 
 func NewReplayGuard(skew time.Duration) *ReplayGuard {
@@ -275,13 +280,21 @@ func (g *ReplayGuard) Check(msgID string, tsMs int64, now time.Time) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cutoff := now.Add(-g.skew)
-	for id, seenAt := range g.seen {
-		if seenAt.Before(cutoff) {
-			delete(g.seen, id)
+	g.ops++
+	if g.ops >= 64 || g.lastClean.IsZero() || now.Sub(g.lastClean) >= 10*time.Second {
+		for id, seenAt := range g.seen {
+			if seenAt.Before(cutoff) {
+				delete(g.seen, id)
+			}
 		}
+		g.lastClean = now
+		g.ops = 0
 	}
-	if _, exists := g.seen[msgID]; exists {
-		return ErrReplayOrExpired
+	if seenAt, exists := g.seen[msgID]; exists {
+		if !seenAt.Before(cutoff) {
+			return ErrReplayOrExpired
+		}
+		delete(g.seen, msgID)
 	}
 	g.seen[msgID] = now
 	return nil

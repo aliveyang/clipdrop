@@ -4,13 +4,13 @@ import {
   decodeBinaryWsFrame,
   decodeUtf8,
   decryptBytes,
-  encryptBytes,
   encryptJson,
   importRoomKey,
   parsePairingUrl,
-  randomId,
-  sha256Hex
+  randomId
 } from "./crypto.js";
+import { createReceiveSink, supportsOpfsStreaming } from "./file-sink.js";
+import { sha256BlobStream } from "./sha256.js";
 import {
   clearPairing,
   enqueueOfflineText,
@@ -19,13 +19,34 @@ import {
   removeOfflineItem,
   savePairing
 } from "./storage.js";
+import {
+  MAX_FILE_BYTES,
+  OFFER_TTL_MS,
+  ReplayGuard,
+  TransferStore
+} from "./transfer-fsm.js";
+import {
+  WsSession,
+  friendlyError,
+  sendEncryptedBinaryChunk,
+  sendEncryptedEnvelope
+} from "./transport.js";
+import {
+  $,
+  formatBytes,
+  renderIncomingOffers,
+  renderOutgoingOffers,
+  renderReceivedTexts,
+  setFeedback,
+  setStatus,
+  tickCountdowns
+} from "./ui.js";
 
-const $ = (id) => document.getElementById(id);
-
-const MAX_FILE_BYTES = 200 * 1024 * 1024;
 const WARN_MEMORY_BYTES = 50 * 1024 * 1024;
-const OFFER_TTL_MS = 5 * 60 * 1000;
-const REPLAY_WINDOW_MS = 5 * 60 * 1000;
+const CHUNK_CONCURRENCY = 4;
+
+const store = new TransferStore();
+const replayGuard = new ReplayGuard();
 
 const state = {
   roomId: null,
@@ -37,33 +58,17 @@ const state = {
   busy: false,
   statusTimer: null,
   uiTickTimer: null,
-  ws: null,
-  wsPingTimer: null,
-  wsReconnectTimer: null,
-  wsBackoffMs: 1000,
-  wsStopped: false,
-  seenMsgIds: new Map(),
-  incomingOffers: new Map(),
-  outgoingOffers: new Map(),
-  acceptedFiles: new Set(),
-  incomingTransfers: new Map(),
   receivedTexts: []
 };
 
-function friendlyError(codeOrMsg) {
-  const map = {
-    DEVICE_OFFLINE: "目标设备当前离线，请确认对方已在线",
-    ACK_TIMEOUT: "对方设备响应超时，请稍后重试",
-    RATE_LIMITED: "发送太频繁，请稍等片刻再试",
-    PAYLOAD_TOO_LARGE: "内容或文件过大，超出限制",
-    ROOM_NOT_FOUND: "配对已失效，请重新扫描电脑二维码",
-    UNAUTHORIZED: "鉴权失败，请重新扫描电脑二维码绑定",
-    DECRYPT_FAILED: "密钥不匹配，请重新扫码绑定",
-    OFFER_EXPIRED: "该文件分享已过期",
-    OFFER_CANCELLED: "发送端已取消该文件分享",
-    NOT_ACCEPTED: "接收端未确认接收该文件"
+function getAuth() {
+  return {
+    roomId: state.roomId,
+    cryptoKey: state.cryptoKey,
+    pwaAuthToken: state.pwaAuthToken,
+    deviceId: state.deviceId,
+    deviceName: state.deviceName
   };
-  return map[codeOrMsg] || codeOrMsg || "网络异常，请稍后重试";
 }
 
 function isStandalone() {
@@ -71,19 +76,6 @@ function isStandalone() {
     window.matchMedia?.("(display-mode: standalone)").matches ||
     window.navigator.standalone === true
   );
-}
-
-function formatBytes(n) {
-  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${n || 0} B`;
-}
-
-function formatRemain(expiresAt) {
-  const sec = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}:${String(s).padStart(2, "0")}`;
 }
 
 function detectDeviceName() {
@@ -94,16 +86,17 @@ function detectDeviceName() {
   return "网页端";
 }
 
-function setStatus(kind, text) {
-  const dot = $("statusDot");
-  dot.className = `dot ${kind}`;
-  $("statusText").textContent = text;
+function rerenderIncoming() {
+  renderIncomingOffers(store, {
+    onAccept: acceptIncomingOffer,
+    onDismiss: dismissIncomingOffer
+  });
 }
 
-function setFeedback(text, kind = "") {
-  const el = $("feedback");
-  el.className = `feedback ${kind}`;
-  el.textContent = text;
+function rerenderOutgoing() {
+  renderOutgoingOffers(store, {
+    onCancel: cancelOutgoingOffer
+  });
 }
 
 async function acquireWakeLock() {
@@ -117,9 +110,7 @@ async function acquireWakeLock() {
 }
 
 async function releaseWakeLockIfIdle() {
-  const hasActiveOut = [...state.outgoingOffers.values()].some((o) => o.activeTransfers > 0);
-  const hasActiveIn = state.incomingTransfers.size > 0;
-  if (hasActiveOut || hasActiveIn) return;
+  if (store.hasActiveTransfers()) return;
   try {
     if (state.wakeLock) {
       await state.wakeLock.release();
@@ -130,22 +121,26 @@ async function releaseWakeLockIfIdle() {
   }
 }
 
-function checkReplay(msgId, ts) {
-  const now = Date.now();
-  if (Math.abs(now - ts) > REPLAY_WINDOW_MS) return false;
-  for (const [id, seenAt] of state.seenMsgIds.entries()) {
-    if (now - seenAt > REPLAY_WINDOW_MS) state.seenMsgIds.delete(id);
-  }
-  if (state.seenMsgIds.has(msgId)) return false;
-  state.seenMsgIds.set(msgId, now);
-  return true;
-}
-
 async function updateQueueBadge() {
   const items = await listOfflineQueue();
   $("queueCount").textContent = String(items.length);
   $("retryQueueBtn").classList.toggle("hidden", items.length === 0);
 }
+
+const wsSession = new WsSession({
+  onOpen: () => refreshRoomStatus(),
+  onTextFrame: (rawText) => handleWsTextFrame(rawText),
+  onBinaryFrame: (buf) => handleWsBinaryFrame(buf),
+  onDisconnect: () => {
+    const incomingChanged = store.abortAllOnDisconnect();
+    rerenderOutgoing();
+    if (incomingChanged) {
+      rerenderIncoming();
+      releaseWakeLockIfIdle();
+    }
+  },
+  onRevoked: () => setStatus("warn", "房间已失效，请重新扫码")
+});
 
 async function refreshRoomStatus() {
   if (!state.roomId) return;
@@ -153,10 +148,8 @@ async function refreshRoomStatus() {
     const res = await fetch(`/api/room/status?roomId=${encodeURIComponent(state.roomId)}`);
     if (!res.ok) return;
     const data = await res.json();
-    const devices = data.devices || [];
-    const peers = devices.filter((d) => d.deviceId !== state.deviceId);
+    const peers = (data.devices || []).filter((d) => d.deviceId !== state.deviceId);
 
-    // Update target device selector
     const sel = $("targetSelect");
     const prev = sel.value;
     sel.innerHTML = `<option value="">同房间全部其他设备</option>`;
@@ -169,9 +162,9 @@ async function refreshRoomStatus() {
     }
     sel.value = prev;
 
-    const wsConnected = state.ws && state.ws.readyState === WebSocket.OPEN;
+    const wsConnected = wsSession.isOpen();
     if (peers.length === 0) {
-      setStatus(wsConnected ? "warn" : "warn", wsConnected ? "仅本机在线" : "未检测到其他设备");
+      setStatus("warn", wsConnected ? "仅本机在线" : "未检测到其他设备");
       $("deviceInfo").textContent = "等待其他电脑或设备上线…";
       return;
     }
@@ -181,148 +174,10 @@ async function refreshRoomStatus() {
     } else {
       setStatus(wsConnected ? "ok" : "relay", `双向加密在线 · ${peers.length} 台对端`);
     }
-    const names = peers.map((d) => d.name).join("、");
-    $("deviceInfo").textContent = `同房间设备：${names}`;
+    $("deviceInfo").textContent = `同房间设备：${peers.map((d) => d.name).join("、")}`;
   } catch {
     setStatus("warn", "网络不可达");
   }
-}
-
-function sendWsJson(obj) {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(JSON.stringify(obj));
-  }
-}
-
-function sendAck(msgId, status = "ok", code = "") {
-  sendWsJson({
-    v: 1,
-    type: "ack",
-    roomId: state.roomId,
-    msgId,
-    ts: Date.now(),
-    deviceId: state.deviceId,
-    status,
-    ...(code ? { code } : {})
-  });
-}
-
-function closeWs() {
-  state.wsStopped = true;
-  if (state.wsPingTimer) {
-    clearInterval(state.wsPingTimer);
-    state.wsPingTimer = null;
-  }
-  if (state.wsReconnectTimer) {
-    clearTimeout(state.wsReconnectTimer);
-    state.wsReconnectTimer = null;
-  }
-  if (state.ws) {
-    try {
-      state.ws.close(1000, "client_reset");
-    } catch {
-      // Ignore
-    }
-    state.ws = null;
-  }
-}
-
-function abortAllOutgoingOnDisconnect() {
-  for (const st of state.outgoingOffers.values()) {
-    st.cancelled = true;
-    for (const ctrl of st.controllers.values()) {
-      ctrl.abort();
-    }
-    st.controllers.clear();
-  }
-  renderOutgoingOffers();
-}
-
-function abortAllIncomingOnDisconnect() {
-  let changed = false;
-  for (const [id, o] of state.incomingOffers.entries()) {
-    if (o.status === "receiving") {
-      o.status = "cancelled";
-      o.error = "网络连接中断，传输已中止";
-      state.acceptedFiles.delete(id);
-      changed = true;
-    }
-  }
-  if (state.incomingTransfers.size > 0) {
-    for (const tr of state.incomingTransfers.values()) {
-      if (tr?.chunks) tr.chunks.length = 0;
-    }
-    state.incomingTransfers.clear();
-    changed = true;
-  }
-  if (changed) {
-    renderIncomingOffers();
-    releaseWakeLockIfIdle();
-  }
-}
-
-function connectWs() {
-  if (!state.roomId || !state.pwaAuthToken || !state.deviceId) return;
-  closeWs();
-  state.wsStopped = false;
-
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const qs = new URLSearchParams({
-    roomId: state.roomId,
-    deviceId: state.deviceId,
-    name: state.deviceName
-  });
-  const wsUrl = `${proto}//${location.host}/ws/pwa?${qs.toString()}`;
-  const ws = new WebSocket(wsUrl, ["clipdrop.v1", `auth.${state.pwaAuthToken}`]);
-  ws.binaryType = "arraybuffer";
-  state.ws = ws;
-
-  ws.addEventListener("open", () => {
-    state.wsBackoffMs = 1000;
-    refreshRoomStatus();
-    if (state.wsPingTimer) clearInterval(state.wsPingTimer);
-    state.wsPingTimer = setInterval(() => {
-      sendWsJson({ v: 1, type: "ping", roomId: state.roomId, msgId: "ping", ts: Date.now() });
-    }, 25000);
-  });
-
-  ws.addEventListener("message", async (ev) => {
-    try {
-      if (typeof ev.data === "string") {
-        await handleWsTextFrame(ev.data);
-      } else if (ev.data instanceof ArrayBuffer) {
-        await handleWsBinaryFrame(ev.data);
-      } else if (ev.data instanceof Blob) {
-        await handleWsBinaryFrame(await ev.data.arrayBuffer());
-      }
-    } catch (err) {
-      console.error("WS message error:", err);
-    }
-  });
-
-  ws.addEventListener("close", (ev) => {
-    if (state.ws === ws) state.ws = null;
-    if (state.wsPingTimer) {
-      clearInterval(state.wsPingTimer);
-      state.wsPingTimer = null;
-    }
-    abortAllOutgoingOnDisconnect();
-    abortAllIncomingOnDisconnect();
-    if (state.wsStopped) return;
-    if (ev.reason === "room_revoked") {
-      setStatus("warn", "房间已失效，请重新扫码");
-      return;
-    }
-    const delay = state.wsBackoffMs;
-    state.wsBackoffMs = Math.min(30000, state.wsBackoffMs * 2);
-    state.wsReconnectTimer = setTimeout(() => {
-      if (!state.wsStopped) connectWs();
-    }, delay);
-  });
-
-  ws.addEventListener("error", () => {
-    // Close event handles reconnect
-  });
 }
 
 async function handleWsTextFrame(rawText) {
@@ -334,15 +189,18 @@ async function handleWsTextFrame(rawText) {
   }
   if (env.type === "pong" || env.type === "status") return;
   if (env.type === "peer-offline") {
-    if (env.deviceId) handlePeerOffline(env.deviceId);
+    if (env.deviceId && store.handlePeerOffline(env.deviceId)) {
+      rerenderIncoming();
+      releaseWakeLockIfIdle();
+    }
     return;
   }
   if (env.roomId !== state.roomId) {
-    sendAck(env.msgId, "error", "INVALID_ENVELOPE");
+    wsSession.sendAck(env.msgId, "error", "INVALID_ENVELOPE");
     return;
   }
-  if (!checkReplay(env.msgId, env.ts)) {
-    sendAck(env.msgId, "error", "REPLAY_OR_EXPIRED");
+  if (!replayGuard.check(env.msgId, env.ts)) {
+    wsSession.sendAck(env.msgId, "error", "REPLAY_OR_EXPIRED");
     return;
   }
 
@@ -362,7 +220,7 @@ async function handleWsTextFrame(rawText) {
       }
     );
   } catch {
-    sendAck(env.msgId, "error", "DECRYPT_FAILED");
+    wsSession.sendAck(env.msgId, "error", "DECRYPT_FAILED");
     return;
   }
 
@@ -374,70 +232,60 @@ async function handleWsTextFrame(rawText) {
       ts: pt.createdTs || Date.now()
     });
     if (state.receivedTexts.length > 20) state.receivedTexts.length = 20;
-    renderReceivedTexts();
-    sendAck(env.msgId, "ok");
+    renderReceivedTexts(state.receivedTexts);
+    wsSession.sendAck(env.msgId, "ok");
     return;
   }
 
   if (env.type === "file-offer") {
     const offer = JSON.parse(decodeUtf8(plainBytes));
-    state.incomingOffers.set(offer.fileId, {
-      ...offer,
-      senderDeviceId: offer.senderDeviceId || env.deviceId || "",
-      expiresAt: offer.expiresAt || Date.now() + OFFER_TTL_MS,
-      status: "pending",
-      receivedChunks: 0,
-      error: ""
-    });
-    renderIncomingOffers();
-    sendAck(env.msgId, "ok");
+    store.receiveOffer(offer, env.deviceId);
+    rerenderIncoming();
+    wsSession.sendAck(env.msgId, "ok");
     return;
   }
 
   if (env.type === "file-accept") {
     const acc = JSON.parse(decodeUtf8(plainBytes));
     const receiverId = acc.receiverDeviceId || env.deviceId || "";
-    const st = state.outgoingOffers.get(acc.fileId);
-    if (!st || st.cancelled) {
-      sendAck(env.msgId, "error", "OFFER_CANCELLED");
+    const res = store.beginOutgoingStream(acc.fileId, receiverId);
+    if (!res.ok) {
+      wsSession.sendAck(env.msgId, "error", res.code);
       return;
     }
-    if (Date.now() > st.meta.expiresAt) {
-      sendAck(env.msgId, "error", "OFFER_EXPIRED");
-      return;
+    wsSession.sendAck(env.msgId, "ok");
+    if (!res.duplicate) {
+      streamOfferToPeer(res.offer, receiverId, res.controller);
     }
-    if (!receiverId) {
-      sendAck(env.msgId, "error", "INVALID_ENVELOPE");
-      return;
-    }
-    sendAck(env.msgId, "ok");
-    streamOfferToPeer(st, receiverId);
     return;
   }
 
   if (env.type === "file-cancel") {
     const cancelMsg = JSON.parse(decodeUtf8(plainBytes));
-    handleIncomingCancel(cancelMsg.fileId, "发送端已取消分享");
-    sendAck(env.msgId, "ok");
+    if (store.cancelIncoming(cancelMsg.fileId, "发送端已取消分享")) {
+      rerenderIncoming();
+      releaseWakeLockIfIdle();
+    }
+    wsSession.sendAck(env.msgId, "ok");
     return;
   }
 
   if (env.type === "file-meta") {
     const meta = JSON.parse(decodeUtf8(plainBytes));
-    if (!state.acceptedFiles.has(meta.fileId)) {
-      sendAck(env.msgId, "error", "NOT_ACCEPTED");
+    // Pure validation before allocating OPFS/memory sink
+    const check = store.validateIncomingMeta(meta);
+    if (!check.ok) {
+      wsSession.sendAck(env.msgId, "error", check.code);
       return;
     }
-    if (meta.size > MAX_FILE_BYTES) {
-      sendAck(env.msgId, "error", "PAYLOAD_TOO_LARGE");
+    const sink = await createReceiveSink(meta.fileId, meta);
+    const res = store.registerIncomingMeta(meta, sink);
+    if (!res.ok) {
+      sink.abort();
+      wsSession.sendAck(env.msgId, "error", res.code);
       return;
     }
-    state.incomingTransfers.set(meta.fileId, {
-      meta,
-      chunks: new Array(meta.totalChunks),
-      receivedCount: 0
-    });
-    sendAck(env.msgId, "ok");
+    wsSession.sendAck(env.msgId, "ok");
     return;
   }
 
@@ -454,11 +302,11 @@ async function handleWsBinaryFrame(arrayBuffer) {
     return;
   }
   if (meta.roomId !== state.roomId) {
-    sendAck(meta.msgId, "error", "INVALID_ENVELOPE");
+    wsSession.sendAck(meta.msgId, "error", "INVALID_ENVELOPE");
     return;
   }
-  if (!checkReplay(meta.msgId, meta.ts)) {
-    sendAck(meta.msgId, "error", "REPLAY_OR_EXPIRED");
+  if (!replayGuard.check(meta.msgId, meta.ts)) {
+    wsSession.sendAck(meta.msgId, "error", "REPLAY_OR_EXPIRED");
     return;
   }
   let plainBytes;
@@ -472,55 +320,47 @@ async function handleWsBinaryFrame(arrayBuffer) {
       ts: meta.ts
     });
   } catch {
-    sendAck(meta.msgId, "error", "DECRYPT_FAILED");
+    wsSession.sendAck(meta.msgId, "error", "DECRYPT_FAILED");
     return;
   }
   await processDecryptedChunk(meta, plainBytes);
 }
 
 async function processDecryptedChunk(env, plainBytes) {
-  if (!state.acceptedFiles.has(env.fileId)) {
-    sendAck(env.msgId, "error", "NOT_ACCEPTED");
+  const begin = store.beginIncomingChunk(env.fileId, env.chunkIndex, plainBytes);
+  if (!begin.ok) {
+    wsSession.sendAck(env.msgId, "error", begin.code);
     return;
   }
-  const tr = state.incomingTransfers.get(env.fileId);
-  if (!tr || env.chunkIndex < 0 || env.chunkIndex >= tr.meta.totalChunks) {
-    sendAck(env.msgId, "error", "INVALID_ENVELOPE");
+  if (begin.duplicate) {
+    wsSession.sendAck(env.msgId, "ok");
     return;
   }
-  if (!tr.chunks[env.chunkIndex]) {
-    tr.chunks[env.chunkIndex] = plainBytes;
-    tr.receivedCount += 1;
+  const { transfer: tr } = begin;
+  if (tr.sink) {
+    try {
+      await tr.sink.write(env.chunkIndex, plainBytes);
+    } catch (err) {
+      store.cancelIncoming(env.fileId, err.message || "写入本地缓存失败");
+      rerenderIncoming();
+      await releaseWakeLockIfIdle();
+      wsSession.sendAck(env.msgId, "error", "INVALID_ENVELOPE");
+      return;
+    }
   }
-
-  const offer = state.incomingOffers.get(env.fileId);
-  if (offer) {
-    offer.receivedChunks = tr.receivedCount;
-  }
-
-  if (tr.receivedCount < tr.meta.totalChunks) {
-    renderIncomingOffers();
-    sendAck(env.msgId, "ok");
+  const commit = store.commitIncomingChunk(env.fileId, env.chunkIndex);
+  if (!commit.ok) {
+    wsSession.sendAck(env.msgId, "error", "OFFER_CANCELLED");
     return;
   }
-
-  // Assemble & verify SHA-256
-  state.incomingTransfers.delete(env.fileId);
-  state.acceptedFiles.delete(env.fileId);
+  if (!commit.shouldFinalize) {
+    rerenderIncoming();
+    wsSession.sendAck(env.msgId, "ok");
+    return;
+  }
 
   try {
-    const totalSize = tr.chunks.reduce((acc, c) => acc + c.byteLength, 0);
-    if (totalSize !== tr.meta.size) {
-      throw new Error("文件大小校验失败");
-    }
-    const blob = new Blob(tr.chunks, { type: tr.meta.mime || "application/octet-stream" });
-    const fullBuf = await blob.arrayBuffer();
-    const actualSha = await sha256Hex(fullBuf);
-    if (tr.meta.sha256 && actualSha.toLowerCase() !== tr.meta.sha256.toLowerCase()) {
-      throw new Error("SHA-256 校验不匹配");
-    }
-
-    // Trigger browser file download
+    const { blob, cleanup } = await tr.sink.finalize();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -528,186 +368,81 @@ async function processDecryptedChunk(env, plainBytes) {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      cleanup();
+    }, 15_000);
 
-    if (offer) {
-      offer.status = "done";
-      offer.receivedChunks = tr.meta.totalChunks;
-    }
+    // Detach sink before completeIncoming so its abort() does not delete the file mid-download
+    tr.sink = null;
+    store.completeIncoming(env.fileId);
     setFeedback(`已接收并开始保存：${tr.meta.name}`, "ok");
-    sendAck(env.msgId, "ok");
+    wsSession.sendAck(env.msgId, "ok");
   } catch (err) {
-    if (offer) {
-      offer.status = "cancelled";
-      offer.error = err.message || "文件校验失败";
-    }
-    sendAck(env.msgId, "error", "INVALID_ENVELOPE");
+    store.cancelIncoming(env.fileId, err.message || "文件校验失败");
+    wsSession.sendAck(env.msgId, "error", "INVALID_ENVELOPE");
   } finally {
-    tr.chunks.length = 0;
-    renderIncomingOffers();
+    rerenderIncoming();
     await releaseWakeLockIfIdle();
   }
 }
 
-function handleIncomingCancel(fileId, reason) {
-  state.acceptedFiles.delete(fileId);
-  state.incomingTransfers.delete(fileId);
-  const o = state.incomingOffers.get(fileId);
-  if (o && o.status !== "done") {
-    o.status = "cancelled";
-    o.error = reason;
-  }
-  renderIncomingOffers();
-  releaseWakeLockIfIdle();
-}
-
-function handlePeerOffline(deviceId) {
-  let changed = false;
-  for (const [id, o] of state.incomingOffers.entries()) {
-    if (o.senderDeviceId === deviceId && o.status !== "done") {
-      o.status = "cancelled";
-      o.error = "发送端已离线";
-      state.acceptedFiles.delete(id);
-      state.incomingTransfers.delete(id);
-      changed = true;
-    }
-  }
-  if (changed) {
-    renderIncomingOffers();
-    releaseWakeLockIfIdle();
-  }
-}
-
 async function acceptIncomingOffer(fileId) {
-  const offer = state.incomingOffers.get(fileId);
-  if (!offer || offer.status !== "pending") return;
-  if (Date.now() > offer.expiresAt) {
-    offer.status = "expired";
-    renderIncomingOffers();
-    return;
-  }
-  if (offer.size > MAX_FILE_BYTES) {
-    setFeedback("文件超过 200 MB 上限，无法接收", "error");
-    return;
-  }
-  if (offer.size > WARN_MEMORY_BYTES) {
+  const current = store.incoming.get(fileId);
+  if (!current) return;
+  if (current.size > WARN_MEMORY_BYTES && !(await supportsOpfsStreaming())) {
     const ok = window.confirm(
-      `该文件大小约 ${formatBytes(offer.size)}，超过 50 MB。手机浏览器需在内存中拼装文件，可能占用较多内存甚至导致页面重启，是否继续接收？`
+      `该文件大小约 ${formatBytes(current.size)}，超过 50 MB。当前浏览器不支持流式缓存，需在内存中拼装文件，是否继续接收？`
     );
     if (!ok) return;
   }
 
-  offer.status = "receiving";
-  offer.receivedChunks = 0;
-  offer.error = "";
-  state.acceptedFiles.add(fileId);
-  renderIncomingOffers();
+  const res = store.beginAccept(fileId);
+  if (!res.ok) {
+    if (res.reason === "PAYLOAD_TOO_LARGE") setFeedback("文件超过 200 MB 上限，无法接收", "error");
+    rerenderIncoming();
+    return;
+  }
+  const offer = res.offer;
+  rerenderIncoming();
   await acquireWakeLock();
 
   try {
-    const msgId = randomId(12);
-    const ts = Date.now();
-    const enc = await encryptJson(
-      state.cryptoKey,
-      {
+    await sendEncryptedEnvelope(getAuth(), {
+      type: "file-accept",
+      fileId,
+      targetDeviceId: offer.senderDeviceId,
+      plaintext: {
         fileId,
         receiverDeviceId: state.deviceId,
         receiverName: state.deviceName
-      },
-      {
-        roomId: state.roomId,
-        msgType: "file-accept",
-        msgId,
-        fileId,
-        chunkIndex: 0,
-        ts
       }
-    );
-    const res = await fetch("/api/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        v: 1,
-        type: "file-accept",
-        roomId: state.roomId,
-        msgId,
-        fileId,
-        deviceId: state.deviceId,
-        targetDeviceId: offer.senderDeviceId,
-        ts,
-        iv: enc.ivBase64url,
-        ciphertext: enc.ciphertextBase64url
-      })
     });
-    if (!res.ok) {
-      const e = await res.json().catch(() => ({}));
-      throw new Error(friendlyError(e.code || `HTTP ${res.status}`));
-    }
-    const out = await res.json();
-    if (!out.delivered || out.delivered < 1) {
-      const code = (out.acks && out.acks[0] && out.acks[0].code) || "ACK_TIMEOUT";
-      throw new Error(friendlyError(code));
-    }
+    store.confirmAccept(fileId);
   } catch (err) {
-    state.acceptedFiles.delete(fileId);
-    if (offer.status === "receiving") {
-      offer.status = "pending";
-      offer.error = err.message;
-    }
+    store.rollbackAccept(fileId, err.message);
     setFeedback(`请求接收失败：${err.message}`, "error");
-    renderIncomingOffers();
+    rerenderIncoming();
     await releaseWakeLockIfIdle();
   }
 }
 
 function dismissIncomingOffer(fileId) {
-  state.incomingOffers.delete(fileId);
-  state.acceptedFiles.delete(fileId);
-  state.incomingTransfers.delete(fileId);
-  renderIncomingOffers();
+  store.dismissIncoming(fileId);
+  rerenderIncoming();
   releaseWakeLockIfIdle();
 }
 
 async function cancelOutgoingOffer(fileId) {
-  const st = state.outgoingOffers.get(fileId);
+  const st = store.cancelOutgoing(fileId);
   if (!st) return;
-  st.cancelled = true;
-  for (const ctrl of st.controllers.values()) {
-    ctrl.abort();
-  }
-  st.controllers.clear();
-  renderOutgoingOffers();
-
+  rerenderOutgoing();
   try {
-    const msgId = randomId(12);
-    const ts = Date.now();
-    const enc = await encryptJson(
-      state.cryptoKey,
-      { fileId, reason: "cancelled" },
-      {
-        roomId: state.roomId,
-        msgType: "file-cancel",
-        msgId,
-        fileId,
-        chunkIndex: 0,
-        ts
-      }
-    );
-    await fetch("/api/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        v: 1,
-        type: "file-cancel",
-        roomId: state.roomId,
-        msgId,
-        fileId,
-        deviceId: state.deviceId,
-        ...(st.targetDeviceId ? { targetDeviceId: st.targetDeviceId } : {}),
-        ts,
-        iv: enc.ivBase64url,
-        ciphertext: enc.ciphertextBase64url
-      })
+    await sendEncryptedEnvelope(getAuth(), {
+      type: "file-cancel",
+      fileId,
+      targetDeviceId: st.targetDeviceId,
+      plaintext: { fileId, reason: "cancelled" }
     });
   } catch {
     // Best-effort cancel notification
@@ -715,27 +450,21 @@ async function cancelOutgoingOffer(fileId) {
   await releaseWakeLockIfIdle();
 }
 
-async function streamOfferToPeer(st, receiverDeviceId) {
-  const key = `${receiverDeviceId}:${randomId(4)}`;
-  const controller = new AbortController();
-  st.controllers.set(key, controller);
-  st.activeTransfers += 1;
-  renderOutgoingOffers();
+async function streamOfferToPeer(st, receiverDeviceId, controller) {
+  rerenderOutgoing();
   await acquireWakeLock();
-
-  const progressWrap = $("progressWrap");
-  const progressFill = $("progressFill");
-  const progressText = $("progressText");
-  progressWrap.classList.remove("hidden");
+  let succeeded = false;
 
   try {
     const { meta, file } = st;
-    // 1. Send encrypted file-meta targeted to this receiver
-    const metaMsgId = randomId(12);
-    const metaTs = Date.now();
-    const metaEnc = await encryptJson(
-      state.cryptoKey,
-      {
+    const auth = getAuth();
+
+    await sendEncryptedEnvelope(auth, {
+      type: "file-meta",
+      fileId: meta.fileId,
+      targetDeviceId: receiverDeviceId,
+      signal: controller.signal,
+      plaintext: {
         fileId: meta.fileId,
         name: meta.name,
         mime: meta.mime,
@@ -744,295 +473,55 @@ async function streamOfferToPeer(st, receiverDeviceId) {
         totalChunks: meta.totalChunks,
         sha256: meta.sha256,
         createdTs: meta.createdTs
-      },
-      {
-        roomId: state.roomId,
-        msgType: "file-meta",
-        msgId: metaMsgId,
-        fileId: meta.fileId,
-        chunkIndex: 0,
-        ts: metaTs
       }
-    );
-    const metaRes = await fetch("/api/send", {
-      method: "POST",
-      signal: controller.signal,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        v: 1,
-        type: "file-meta",
-        roomId: state.roomId,
-        msgId: metaMsgId,
-        fileId: meta.fileId,
-        deviceId: state.deviceId,
-        targetDeviceId: receiverDeviceId,
-        ts: metaTs,
-        iv: metaEnc.ivBase64url,
-        ciphertext: metaEnc.ciphertextBase64url
-      })
     });
-    if (!metaRes.ok) {
-      const e = await metaRes.json().catch(() => ({}));
-      throw new Error(friendlyError(e.code || `meta HTTP ${metaRes.status}`));
-    }
-    const metaOut = await metaRes.json();
-    if (!metaOut.delivered || metaOut.delivered < 1) {
-      const code = (metaOut.acks && metaOut.acks[0] && metaOut.acks[0].code) || "ACK_TIMEOUT";
-      throw new Error(friendlyError(code));
-    }
 
-    // 2. Stream chunks with concurrency = 2
     let completed = 0;
     const queue = Array.from({ length: meta.totalChunks }, (_, i) => i);
 
-    async function sendChunk(idx) {
-      const start = idx * meta.chunkSize;
-      const end = Math.min(file.size, start + meta.chunkSize);
-      const slice = new Uint8Array(await file.slice(start, end).arrayBuffer());
-      let lastErr;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-        const msgId = randomId(12);
-        const ts = Date.now();
-        const encChunk = await encryptBytes(state.cryptoKey, slice, {
-          roomId: state.roomId,
-          msgType: "file-chunk",
-          msgId,
-          fileId: meta.fileId,
-          chunkIndex: idx,
-          ts
-        });
-        try {
-          const res = await fetch("/api/send", {
-            method: "POST",
-            signal: controller.signal,
-            headers: {
-              "Content-Type": "application/octet-stream",
-              "X-Envelope-Version": "1",
-              "X-Msg-Type": "file-chunk",
-              "X-Room-Id": state.roomId,
-              "X-Msg-Id": msgId,
-              "X-File-Id": meta.fileId,
-              "X-Chunk-Index": String(idx),
-              "X-Total-Chunks": String(meta.totalChunks),
-              "X-Ts": String(ts),
-              "X-IV": encChunk.ivBase64url,
-              "X-Device-Id": state.deviceId,
-              "X-Target-Device-Id": receiverDeviceId
-            },
-            body: encChunk.ciphertext
-          });
-          if (!res.ok) {
-            const e = await res.json().catch(() => ({}));
-            throw new Error(friendlyError(e.code || `分块 ${idx + 1} 失败 (HTTP ${res.status})`));
-          }
-          const out = await res.json();
-          if (!out.delivered || out.delivered < 1) {
-            const code = (out.acks && out.acks[0] && out.acks[0].code) || "ACK_TIMEOUT";
-            throw new Error(friendlyError(code));
-          }
-          return;
-        } catch (err) {
-          if (controller.signal.aborted) throw err;
-          lastErr = err;
-          if (attempt < 2) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
-        }
-      }
-      throw lastErr;
-    }
-
     async function worker() {
-      while (!controller.signal.aborted && queue.length > 0) {
-        const idx = queue.shift();
-        await sendChunk(idx);
-        completed += 1;
-        const pct = Math.round((completed / meta.totalChunks) * 100);
-        progressFill.style.width = `${pct}%`;
-        progressText.textContent = `发送 ${meta.name}：${completed}/${meta.totalChunks} (${pct}%)`;
+      try {
+        while (!controller.signal.aborted && queue.length > 0) {
+          const idx = queue.shift();
+          const start = idx * meta.chunkSize;
+          const end = Math.min(file.size, start + meta.chunkSize);
+          const plainBytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+          await sendEncryptedBinaryChunk(auth, {
+            fileId: meta.fileId,
+            chunkIndex: idx,
+            totalChunks: meta.totalChunks,
+            targetDeviceId: receiverDeviceId,
+            plainBytes,
+            signal: controller.signal
+          });
+          completed += 1;
+          store.updateOutgoingProgress(meta.fileId, receiverDeviceId, completed);
+          rerenderOutgoing();
+        }
+      } catch (err) {
+        controller.abort();
+        throw err;
       }
     }
 
-    const settled = await Promise.allSettled([worker(), worker()]);
-    const failed = settled.find((r) => r.status === "rejected");
+    const workers = Array.from({ length: CHUNK_CONCURRENCY }, () => worker());
+    const settled = await Promise.allSettled(workers);
+    const failed =
+      settled.find((r) => r.status === "rejected" && r.reason?.name !== "AbortError") ||
+      settled.find((r) => r.status === "rejected");
     if (failed) throw failed.reason;
+    if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
 
-    st.completedCount += 1;
+    succeeded = true;
     setFeedback(`已完成向对方传输：${meta.name}`, "ok");
   } catch (err) {
     if (err?.name !== "AbortError") {
       setFeedback(`文件传输失败：${err.message}`, "error");
     }
   } finally {
-    st.controllers.delete(key);
-    st.activeTransfers = Math.max(0, st.activeTransfers - 1);
-    renderOutgoingOffers();
-    setTimeout(() => {
-      const anyActive = [...state.outgoingOffers.values()].some((o) => o.activeTransfers > 0);
-      if (!anyActive) progressWrap.classList.add("hidden");
-    }, 2000);
+    store.finishOutgoingStream(st.meta.fileId, receiverDeviceId, succeeded);
+    rerenderOutgoing();
     await releaseWakeLockIfIdle();
-  }
-}
-
-function renderIncomingOffers() {
-  const card = $("incomingOffersCard");
-  const ul = $("incomingOffersList");
-  const items = [...state.incomingOffers.values()].sort((a, b) => (b.createdTs || 0) - (a.createdTs || 0));
-  if (!items.length) {
-    card.classList.add("hidden");
-    ul.innerHTML = "";
-    return;
-  }
-  card.classList.remove("hidden");
-  ul.innerHTML = "";
-  const now = Date.now();
-  for (const o of items) {
-    if (o.status === "pending" && now > o.expiresAt) o.status = "expired";
-    const li = document.createElement("li");
-    li.className = "item-row";
-
-    let metaText = "";
-    if (o.status === "pending") {
-      metaText = `来自 ${o.senderName || "其他设备"} · ${formatBytes(o.size)} · 剩余 ${formatRemain(o.expiresAt)}`;
-    } else if (o.status === "receiving") {
-      const pct = o.totalChunks > 0 ? Math.min(100, Math.round((o.receivedChunks / o.totalChunks) * 100)) : 0;
-      metaText = `正在接收 ${pct}% (${o.receivedChunks}/${o.totalChunks}) · ${formatBytes(o.size)}`;
-    } else if (o.status === "done") {
-      metaText = `已接收完成 · ${formatBytes(o.size)}`;
-    } else if (o.status === "expired") {
-      metaText = `已过期 · ${formatBytes(o.size)}`;
-    } else {
-      metaText = `${o.error || "已取消"} · ${formatBytes(o.size)}`;
-    }
-
-    const info = document.createElement("div");
-    info.className = "item-info";
-    const title = document.createElement("div");
-    title.className = "item-title";
-    title.textContent = o.name;
-    title.title = o.name;
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
-    meta.textContent = metaText;
-    info.appendChild(title);
-    info.appendChild(meta);
-
-    const actions = document.createElement("div");
-    actions.className = "item-actions";
-    if (o.status === "pending") {
-      const acceptBtn = document.createElement("button");
-      acceptBtn.className = "btn primary sm";
-      acceptBtn.type = "button";
-      acceptBtn.textContent = "接收";
-      acceptBtn.addEventListener("click", () => acceptIncomingOffer(o.fileId));
-      actions.appendChild(acceptBtn);
-    }
-    const dismissBtn = document.createElement("button");
-    dismissBtn.className = "btn secondary sm";
-    dismissBtn.type = "button";
-    dismissBtn.textContent = o.status === "pending" ? "忽略" : "关闭";
-    dismissBtn.addEventListener("click", () => dismissIncomingOffer(o.fileId));
-    actions.appendChild(dismissBtn);
-
-    li.appendChild(info);
-    li.appendChild(actions);
-    ul.appendChild(li);
-  }
-}
-
-function renderOutgoingOffers() {
-  const card = $("outgoingOffersCard");
-  const ul = $("outgoingOffersList");
-  const now = Date.now();
-  const visible = [...state.outgoingOffers.values()]
-    .filter((st) => (!st.cancelled && now <= st.meta.expiresAt) || st.activeTransfers > 0)
-    .sort((a, b) => b.meta.createdTs - a.meta.createdTs);
-  if (!visible.length) {
-    card.classList.add("hidden");
-    ul.innerHTML = "";
-    return;
-  }
-  card.classList.remove("hidden");
-  ul.innerHTML = "";
-  for (const st of visible) {
-    const li = document.createElement("li");
-    li.className = "item-row";
-    const active = !st.cancelled && now <= st.meta.expiresAt;
-    const metaText = active
-      ? `${formatBytes(st.meta.size)} · 剩余 ${formatRemain(st.meta.expiresAt)} · 传输中 ${st.activeTransfers} / 已领 ${st.completedCount}`
-      : `${formatBytes(st.meta.size)} · 已过期（进行中 ${st.activeTransfers}）`;
-
-    const info = document.createElement("div");
-    info.className = "item-info";
-    const title = document.createElement("div");
-    title.className = "item-title";
-    title.textContent = st.meta.name;
-    title.title = st.meta.name;
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
-    meta.textContent = metaText;
-    info.appendChild(title);
-    info.appendChild(meta);
-
-    const actions = document.createElement("div");
-    actions.className = "item-actions";
-    const cancelBtn = document.createElement("button");
-    cancelBtn.className = "btn danger-outline sm";
-    cancelBtn.type = "button";
-    cancelBtn.textContent = "取消分享";
-    cancelBtn.addEventListener("click", () => cancelOutgoingOffer(st.meta.fileId));
-    actions.appendChild(cancelBtn);
-
-    li.appendChild(info);
-    li.appendChild(actions);
-    ul.appendChild(li);
-  }
-}
-
-function renderReceivedTexts() {
-  const card = $("receivedTextsCard");
-  const ul = $("receivedTextsList");
-  if (!state.receivedTexts.length) {
-    card.classList.add("hidden");
-    ul.innerHTML = "";
-    return;
-  }
-  card.classList.remove("hidden");
-  ul.innerHTML = "";
-  for (const item of state.receivedTexts) {
-    const li = document.createElement("li");
-    li.className = "item-row";
-
-    const info = document.createElement("div");
-    info.className = "item-info";
-    const body = document.createElement("div");
-    body.className = "item-text";
-    body.textContent = item.text;
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
-    meta.textContent = new Date(item.ts).toLocaleTimeString();
-    info.appendChild(body);
-    info.appendChild(meta);
-
-    const actions = document.createElement("div");
-    actions.className = "item-actions";
-    const copyBtn = document.createElement("button");
-    copyBtn.className = "btn secondary sm";
-    copyBtn.type = "button";
-    copyBtn.textContent = "复制";
-    copyBtn.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(item.text);
-        setFeedback("已复制到手机剪贴板", "ok");
-      } catch {
-        setFeedback("浏览器未允许写入剪贴板，请长按文本复制", "error");
-      }
-    });
-    actions.appendChild(copyBtn);
-
-    li.appendChild(info);
-    li.appendChild(actions);
-    ul.appendChild(li);
   }
 }
 
@@ -1085,7 +574,7 @@ async function initPairing() {
   }
 
   if (!state.cryptoKey || !state.pwaAuthToken) {
-    closeWs();
+    wsSession.close();
     $("pairingPrompt").classList.remove("hidden");
     $("composer").classList.add("hidden");
     setStatus("warn", "未绑定或需升级扫码");
@@ -1101,15 +590,15 @@ async function initPairing() {
   $("pairingPrompt").classList.add("hidden");
   $("composer").classList.remove("hidden");
   await updateQueueBadge();
-  connectWs();
+  wsSession.connect(getAuth());
   await refreshRoomStatus();
   if (state.statusTimer) clearInterval(state.statusTimer);
   state.statusTimer = setInterval(refreshRoomStatus, 8000);
   if (state.uiTickTimer) clearInterval(state.uiTickTimer);
-  state.uiTickTimer = setInterval(() => {
-    if (state.incomingOffers.size > 0) renderIncomingOffers();
-    if (state.outgoingOffers.size > 0) renderOutgoingOffers();
-  }, 1000);
+  state.uiTickTimer = setInterval(
+    () => tickCountdowns(store, rerenderIncoming, rerenderOutgoing),
+    1000
+  );
 
   const sp = new URLSearchParams(window.location.search);
   const sharedParts = [sp.get("shared_title"), sp.get("shared_text"), sp.get("shared_url")].filter(Boolean);
@@ -1122,14 +611,11 @@ async function initPairing() {
 }
 
 async function encryptOfflineItem(id, text, createdTs) {
-  const encRes = await encryptJson(state.cryptoKey, { text, createdTs }, {
-    roomId: state.roomId,
-    msgType: "text",
-    msgId: id,
-    fileId: "-",
-    chunkIndex: 0,
-    ts: createdTs
-  });
+  const encRes = await encryptJson(
+    state.cryptoKey,
+    { text, createdTs },
+    { roomId: state.roomId, msgType: "text", msgId: id, fileId: "-", chunkIndex: 0, ts: createdTs }
+  );
   return { id, createdTs, iv: encRes.ivBase64url, ciphertext: encRes.ciphertextBase64url };
 }
 
@@ -1139,72 +625,33 @@ async function decryptOfflineItem(item) {
     state.cryptoKey,
     base64UrlToBytes(item.iv),
     base64UrlToBytes(item.ciphertext),
-    {
-      roomId: state.roomId,
-      msgType: "text",
-      msgId: item.id,
-      fileId: "-",
-      chunkIndex: 0,
-      ts: item.createdTs
-    }
+    { roomId: state.roomId, msgType: "text", msgId: item.id, fileId: "-", chunkIndex: 0, ts: item.createdTs }
   );
-  const parsed = JSON.parse(decodeUtf8(plain));
-  return parsed.text || "";
+  return JSON.parse(decodeUtf8(plain)).text || "";
 }
 
 async function sendTextPayload(text, createdTs = Date.now(), fromQueueId = null) {
-  const msgId = randomId(12);
-  const ts = Date.now();
   const targetDeviceId = $("targetSelect")?.value || "";
-  const aadParams = {
-    roomId: state.roomId,
-    msgType: "text",
-    msgId,
-    fileId: "-",
-    chunkIndex: 0,
-    ts
-  };
-  const encRes = await encryptJson(
-    state.cryptoKey,
-    { text, format: "plain", createdTs },
-    aadParams
-  );
-
-  const res = await fetch("/api/send", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      v: 1,
-      type: "text",
-      roomId: state.roomId,
-      msgId,
-      deviceId: state.deviceId,
-      ...(targetDeviceId ? { targetDeviceId } : {}),
-      ts,
-      iv: encRes.ivBase64url,
-      ciphertext: encRes.ciphertextBase64url
-    })
+  const resp = await sendEncryptedEnvelope(getAuth(), {
+    type: "text",
+    targetDeviceId,
+    plaintext: { text, format: "plain", createdTs },
+    allowOfflineStatus: true
   });
 
-  if (res.status === 409 || !res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    if (res.status === 409 && !fromQueueId) {
+  if (resp.offline) {
+    if (!fromQueueId) {
       const qid = randomId(12);
-      const encryptedItem = await encryptOfflineItem(qid, text, createdTs);
-      await enqueueOfflineText(encryptedItem);
+      await enqueueOfflineText(await encryptOfflineItem(qid, text, createdTs));
       await updateQueueBadge();
       setStatus("warn", "已暂存待补发");
       setFeedback("目标设备离线，已加密暂存本地队列，对方上线后点「补发离线队列」", "error");
       return false;
     }
-    throw new Error(friendlyError(errBody.code || `HTTP ${res.status}`));
+    throw new Error(friendlyError("DEVICE_OFFLINE"));
   }
 
-  const out = await res.json();
-  if (!out.delivered || out.delivered < 1) {
-    const firstCode = (out.acks && out.acks[0] && out.acks[0].code) || "ACK_TIMEOUT";
-    throw new Error(friendlyError(firstCode));
-  }
+  const out = resp.result;
   if (fromQueueId) await removeOfflineItem(fromQueueId);
   await updateQueueBadge();
   const lockedCount = (out.acks || []).filter((a) => a.status === "locked").length;
@@ -1264,17 +711,16 @@ async function handleFileSelect(file) {
     $("fileInput").value = "";
     return;
   }
-  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+  if (!wsSession.isOpen()) {
     setFeedback("当前未建立实时连接，无法等待对方确认接收，请稍候重连", "error");
     $("fileInput").value = "";
     return;
   }
 
   state.busy = true;
-  setFeedback(`正在计算 ${file.name} 校验值…`);
+  setFeedback(`正在流式计算 ${file.name} 校验值…`);
   try {
-    const fullBuf = await file.arrayBuffer();
-    const fullSha = await sha256Hex(fullBuf);
+    const fullSha = await sha256BlobStream(file);
     const chunkSize = chooseChunkSize(file.size);
     const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
     const fileId = randomId(12);
@@ -1296,56 +742,22 @@ async function handleFileSelect(file) {
       expiresAt
     };
 
-    const offerState = {
-      meta,
-      file,
-      targetDeviceId,
-      cancelled: false,
-      activeTransfers: 0,
-      completedCount: 0,
-      controllers: new Map()
-    };
-    state.outgoingOffers.set(fileId, offerState);
-
-    const msgId = randomId(12);
-    const enc = await encryptJson(state.cryptoKey, meta, {
-      roomId: state.roomId,
-      msgType: "file-offer",
-      msgId,
-      fileId,
-      chunkIndex: 0,
-      ts: createdTs
-    });
-
-    const res = await fetch("/api/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        v: 1,
+    store.addOutgoing(meta, file, targetDeviceId);
+    let out;
+    try {
+      const resp = await sendEncryptedEnvelope(getAuth(), {
         type: "file-offer",
-        roomId: state.roomId,
-        msgId,
         fileId,
-        deviceId: state.deviceId,
-        ...(targetDeviceId ? { targetDeviceId } : {}),
-        ts: createdTs,
-        iv: enc.ivBase64url,
-        ciphertext: enc.ciphertextBase64url
-      })
-    });
-    if (!res.ok) {
-      state.outgoingOffers.delete(fileId);
-      const e = await res.json().catch(() => ({}));
-      throw new Error(friendlyError(e.code || `HTTP ${res.status}`));
-    }
-    const out = await res.json();
-    if (!out.delivered || out.delivered < 1) {
-      state.outgoingOffers.delete(fileId);
-      const code = (out.acks && out.acks[0] && out.acks[0].code) || "ACK_TIMEOUT";
-      throw new Error(friendlyError(code));
+        targetDeviceId,
+        plaintext: meta
+      });
+      out = resp.result;
+    } catch (err) {
+      store.outgoing.delete(fileId);
+      throw err;
     }
 
-    renderOutgoingOffers();
+    rerenderOutgoing();
     setFeedback(`已向 ${out.delivered} 台设备发出通知，等待对方点击「接收」（5 分钟有效）`, "ok");
   } catch (err) {
     setFeedback(`发起文件分享失败：${err.message}`, "error");
@@ -1372,7 +784,7 @@ $("testSendBtn").addEventListener("click", () => handleSendText("跨端快投配
 $("retryQueueBtn").addEventListener("click", () => handleRetryQueue());
 $("clearTextsBtn").addEventListener("click", () => {
   state.receivedTexts = [];
-  renderReceivedTexts();
+  renderReceivedTexts(state.receivedTexts);
 });
 $("fileInput").addEventListener("change", (e) => {
   if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
@@ -1388,19 +800,17 @@ $("bindBtn").addEventListener("click", async () => {
   }
 });
 $("resetPairBtn").addEventListener("click", async () => {
-  closeWs();
+  wsSession.close();
   await clearPairing();
   state.roomId = null;
   state.cryptoKey = null;
   state.pwaAuthToken = null;
-  state.incomingOffers.clear();
-  state.outgoingOffers.clear();
-  state.acceptedFiles.clear();
-  state.incomingTransfers.clear();
+  store.clear();
+  replayGuard.clear();
   state.receivedTexts = [];
-  renderIncomingOffers();
-  renderOutgoingOffers();
-  renderReceivedTexts();
+  rerenderIncoming();
+  rerenderOutgoing();
+  renderReceivedTexts(state.receivedTexts);
   window.history.replaceState(null, "", "/");
   await initPairing();
 });
@@ -1410,9 +820,7 @@ if ("serviceWorker" in navigator) {
 }
 
 window.addEventListener("hashchange", () => {
-  if (parsePairingUrl(window.location.href)) {
-    initPairing();
-  }
+  if (parsePairingUrl(window.location.href)) initPairing();
 });
 
 if ("launchQueue" in window && typeof window.launchQueue?.setConsumer === "function") {

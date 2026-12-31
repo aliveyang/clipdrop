@@ -28,8 +28,9 @@ export class RoomDO {
     /** @type {{ text: { tokens: number, lastRefill: number }, chunk: { tokens: number, lastRefill: number } }} */
     this.buckets = {
       text: { tokens: this._num("TEXT_BURST", 15), lastRefill: Date.now() },
-      chunk: { tokens: this._num("CHUNK_BURST", 30), lastRefill: Date.now() }
+      chunk: { tokens: this._num("CHUNK_BURST", 60), lastRefill: Date.now() }
     };
+    this._lastActiveSavedAt = 0;
   }
 
   _num(key, fallback) {
@@ -37,11 +38,18 @@ export class RoomDO {
     return Number.isFinite(v) && v > 0 ? v : fallback;
   }
 
+  async _touchLastActive(force = false) {
+    const now = Date.now();
+    if (!force && now - this._lastActiveSavedAt < 60_000) return;
+    this._lastActiveSavedAt = now;
+    await this.ctx.storage.put(STORAGE_LAST_ACTIVE, now);
+  }
+
   _consumeToken(kind) {
     const now = Date.now();
     const ratePerMin =
-      kind === "chunk" ? this._num("CHUNK_RATE_PER_MIN", 120) : this._num("TEXT_RATE_PER_MIN", 30);
-    const burst = kind === "chunk" ? this._num("CHUNK_BURST", 30) : this._num("TEXT_BURST", 15);
+      kind === "chunk" ? this._num("CHUNK_RATE_PER_MIN", 600) : this._num("TEXT_RATE_PER_MIN", 30);
+    const burst = kind === "chunk" ? this._num("CHUNK_BURST", 60) : this._num("TEXT_BURST", 15);
     const bucket = this.buckets[kind];
     const elapsedMin = Math.max(0, (now - bucket.lastRefill) / 60000);
     bucket.tokens = Math.min(burst, bucket.tokens + elapsedMin * ratePerMin);
@@ -348,6 +356,12 @@ export class RoomDO {
       frameToSend = rawText;
     }
 
+    await this._touchLastActive();
+
+    if (this.pendingAcks.has(msgId)) {
+      return errorResponse("REPLAY_OR_EXPIRED", 409, "Duplicate in-flight msgId");
+    }
+
     const targets = [];
     for (const ws of sockets) {
       const meta = ws.deserializeAttachment() || {};
@@ -371,7 +385,6 @@ export class RoomDO {
       return errorResponse("DEVICE_OFFLINE", 409, "No reachable target desktop clients");
     }
 
-    await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
     const acks = await this._waitForAcks(msgId, targets, this._num("ACK_TIMEOUT_MS", 2500));
     const delivered = acks.filter((a) => a.status === "ok" || a.status === "locked").length;
     return jsonResponse({ ok: true, msgId, delivered, totalTargets: targets.length, acks });

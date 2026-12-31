@@ -5,12 +5,14 @@ import worker, { RoomDO } from "../src/index.mjs";
 class MockStorage {
   constructor() {
     this.map = new Map();
+    this.putCounts = new Map();
   }
   async get(k) {
     return this.map.get(k);
   }
   async put(k, v) {
     this.map.set(k, v);
+    this.putCounts.set(k, (this.putCounts.get(k) || 0) + 1);
   }
 }
 
@@ -412,4 +414,107 @@ test("RoomDO enforces PWA token on /ws/pwa, forwards file-offer/accept/cancel, a
   const offlineMsg = JSON.parse(wsPwa.sent[1]);
   assert.equal(offlineMsg.type, "peer-offline");
   assert.equal(offlineMsg.deviceId, "dev-win-0001");
+});
+
+test("RoomDO rejects duplicate in-flight msgId and preserves pendingAcks invariant under interleaved events", async () => {
+  const roomId = "PropRoomId1234567890abcd";
+  const token = "pc_prop_token_0123456789abcdef0123456789abc";
+  const { ctx, room } = makeRoomDO({ ACK_TIMEOUT_MS: "80", TEXT_RATE_PER_MIN: "600", TEXT_BURST: "200" });
+
+  await room.fetch(
+    new Request("https://relay.test/api/room/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
+      body: JSON.stringify({ roomId, deviceId: "dev-prop-001", name: "PC1" })
+    })
+  );
+
+  const ws1 = new MockSocket();
+  const ws2 = new MockSocket();
+  ctx.acceptWebSocket(ws1);
+  ctx.acceptWebSocket(ws2);
+  ws1.serializeAttachment({ roomId, deviceId: "dev-prop-001", name: "PC1", kind: "desktop", status: "online" });
+  ws2.serializeAttachment({ roomId, deviceId: "dev-prop-002", name: "PC2", kind: "desktop", status: "online" });
+
+  // 1. Duplicate in-flight msgId must return 409 REPLAY_OR_EXPIRED without clobbering first waiter.
+  const firstP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        v: 1,
+        type: "text",
+        roomId,
+        msgId: "dup-inflight-001",
+        deviceId: "dev-prop-001",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+
+  const dupRes = await room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        v: 1,
+        type: "text",
+        roomId,
+        msgId: "dup-inflight-001",
+        deviceId: "dev-prop-001",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  assert.equal(dupRes.status, 409);
+  assert.equal((await dupRes.json()).code, "REPLAY_OR_EXPIRED");
+
+  await room.webSocketMessage(ws2, JSON.stringify({ v: 1, type: "ack", msgId: "dup-inflight-001", status: "ok" }));
+  const firstRes = await firstP;
+  assert.equal(firstRes.status, 200);
+  assert.equal((await firstRes.json()).delivered, 1);
+
+  // 2. Interleaved sends with mixed ack / timeout / disconnect must leave pendingAcks empty.
+  const inflight = [];
+  for (let i = 0; i < 20; i++) {
+    const msgId = `prop-msg-${String(i).padStart(4, "0")}`;
+    const p = room.fetch(
+      new Request("https://relay.test/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          v: 1,
+          type: "text",
+          roomId,
+          msgId,
+          deviceId: "dev-prop-001",
+          ts: Date.now(),
+          iv: "AAAAAAAAAAAAAAAA",
+          ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+        })
+      })
+    );
+    inflight.push({ msgId, p });
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  for (let i = 0; i < inflight.length; i++) {
+    if (i % 2 === 0) {
+      await room.webSocketMessage(ws2, JSON.stringify({ v: 1, type: "ack", msgId: inflight[i].msgId, status: "ok" }));
+    }
+  }
+  const responses = await Promise.all(inflight.map((x) => x.p));
+  for (const res of responses) {
+    assert.equal(res.status, 200);
+  }
+  assert.equal(room.pendingAcks.size, 0, "pendingAcks must be completely drained");
+  // Verify STORAGE_LAST_ACTIVE write throttling: 21 sends within 1s should write at most 2 times (register + 1 throttled send).
+  assert.ok(
+    (ctx.storage.putCounts.get("lastActiveTs") || 0) <= 2,
+    `expected throttled lastActiveTs writes <= 2, got ${ctx.storage.putCounts.get("lastActiveTs")}`
+  );
 });

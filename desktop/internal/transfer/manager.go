@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -29,11 +30,13 @@ const (
 )
 
 type activeTransfer struct {
-	meta     protocol.PlaintextFileMeta
-	partPath string
-	file     *os.File
-	received []bool
-	gotCount int
+	meta       protocol.PlaintextFileMeta
+	partPath   string
+	file       *os.File
+	received   []bool
+	gotCount   int
+	seqHash    hash.Hash
+	nextSeqIdx int
 }
 
 type Manager struct {
@@ -72,6 +75,9 @@ func (m *Manager) RegisterMeta(meta protocol.PlaintextFileMeta) error {
 	if !protocol.IsValidFileID(meta.FileID) || meta.TotalChunks < 1 || meta.ChunkSize < 1 || meta.Size < 0 {
 		return protocol.ErrInvalidEnvelope
 	}
+	if !protocol.IsValidSHA256Hex(meta.SHA256) {
+		return protocol.ErrInvalidEnvelope
+	}
 	if meta.TotalChunks > maxTotalChunks || meta.ChunkSize > maxChunkSize || meta.Size > m.maxBytes {
 		return ErrLimitExceeded
 	}
@@ -98,6 +104,7 @@ func (m *Manager) RegisterMeta(meta protocol.PlaintextFileMeta) error {
 		partPath: partPath,
 		file:     f,
 		received: make([]bool, meta.TotalChunks),
+		seqHash:  sha256.New(),
 	}
 	return nil
 }
@@ -117,23 +124,42 @@ func (m *Manager) WriteChunk(fileID string, chunkIndex int, plaintext []byte) (d
 		return false, "", protocol.ErrInvalidEnvelope
 	}
 	offset := int64(chunkIndex) * int64(tr.meta.ChunkSize)
-	if len(plaintext) > tr.meta.ChunkSize || offset+int64(len(plaintext)) > tr.meta.Size {
+	expectedLen := int64(tr.meta.ChunkSize)
+	if chunkIndex == tr.meta.TotalChunks-1 {
+		expectedLen = tr.meta.Size - offset
+	}
+	if int64(len(plaintext)) != expectedLen {
 		m.mu.Unlock()
 		return false, "", ErrSizeMismatch
+	}
+	if tr.received[chunkIndex] {
+		m.mu.Unlock()
+		return false, "", nil
 	}
 	if _, err := tr.file.WriteAt(plaintext, offset); err != nil {
 		m.mu.Unlock()
 		return false, "", err
 	}
-	if !tr.received[chunkIndex] {
-		tr.received[chunkIndex] = true
-		tr.gotCount++
+	tr.received[chunkIndex] = true
+	tr.gotCount++
+	if tr.seqHash != nil {
+		if chunkIndex == tr.nextSeqIdx {
+			_, _ = tr.seqHash.Write(plaintext)
+			tr.nextSeqIdx++
+		} else {
+			// Out-of-order chunk arrived: fall back to full-file disk SHA-256 on finalize.
+			tr.seqHash = nil
+		}
 	}
 	if tr.gotCount < tr.meta.TotalChunks {
 		m.mu.Unlock()
 		return false, "", nil
 	}
 	// Detach from active map before slow disk sync / SHA-256 / rename
+	var fastHex string
+	if tr.seqHash != nil && tr.nextSeqIdx == tr.meta.TotalChunks {
+		fastHex = hex.EncodeToString(tr.seqHash.Sum(nil))
+	}
 	delete(m.active, fileID)
 	m.mu.Unlock()
 
@@ -157,12 +183,15 @@ func (m *Manager) WriteChunk(fileID string, chunkIndex int, plaintext []byte) (d
 		return false, "", fmt.Errorf("%w: got %d want %d", ErrSizeMismatch, info.Size(), tr.meta.Size)
 	}
 
-	actualHex, err := fileSHA256Hex(tr.partPath)
-	if err != nil {
-		_ = os.Remove(tr.partPath)
-		return false, "", err
+	actualHex := fastHex
+	if actualHex == "" {
+		actualHex, err = fileSHA256Hex(tr.partPath)
+		if err != nil {
+			_ = os.Remove(tr.partPath)
+			return false, "", err
+		}
 	}
-	if tr.meta.SHA256 != "" && !strings.EqualFold(actualHex, tr.meta.SHA256) {
+	if !strings.EqualFold(actualHex, tr.meta.SHA256) {
 		_ = os.Remove(tr.partPath)
 		return false, "", fmt.Errorf("%w: got %s want %s", ErrHashMismatch, actualHex, tr.meta.SHA256)
 	}
@@ -238,6 +267,16 @@ func (m *Manager) CleanupStaleParts(now time.Time) (int, error) {
 		}
 	}
 	return removed, nil
+}
+
+// ReceivedCount returns the deduplicated number of received chunks for an active transfer.
+func (m *Manager) ReceivedCount(fileID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if tr, ok := m.active[fileID]; ok {
+		return tr.gotCount
+	}
+	return 0
 }
 
 func (m *Manager) Abort(fileID string) bool {

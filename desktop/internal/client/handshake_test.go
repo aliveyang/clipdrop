@@ -221,10 +221,9 @@ func TestOfferAcceptAndCancelLifecycle(t *testing.T) {
 		t.Fatalf("unexpected incoming offers: %+v", offers)
 	}
 
-	// 2. Simulate user accepting offer locally, then receiving file-meta + file-chunk
+	// 2. Simulate user accepting offer locally (Accepting state), then receiving file-meta + file-chunk
 	cli.mu.Lock()
-	cli.incomingOffers["file-hand-0001"].Status = "receiving"
-	cli.acceptedFiles["file-hand-0001"] = true
+	cli.incomingOffers["file-hand-0001"].Status = OfferAccepting
 	cli.mu.Unlock()
 
 	metaPayload := encryptTestEnvelope(t, key, "file-meta", cfg.Pairing.RoomID, "msg-meta-0001", "file-hand-0001", protocol.PlaintextFileMeta{
@@ -240,6 +239,14 @@ func TestOfferAcceptAndCancelLifecycle(t *testing.T) {
 	cli.handleTextFrame(c1, metaPayload)
 	if ack2 := <-acks; ack2.Status != "ok" {
 		t.Fatalf("expected ok ack for accepted file-meta, got %+v", ack2)
+	}
+	// Late rollbackAccept after file-meta transitioned state to OfferReceiving must be ignored.
+	cli.rollbackAccept("file-hand-0001", "late network error")
+	cli.mu.RLock()
+	stAfterRollback := cli.incomingOffers["file-hand-0001"].Status
+	cli.mu.RUnlock()
+	if stAfterRollback != OfferReceiving {
+		t.Fatalf("expected status to remain %s after late rollback, got %s", OfferReceiving, stAfterRollback)
 	}
 
 	// Send file-chunk as JSON envelope

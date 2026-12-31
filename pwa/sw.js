@@ -1,5 +1,19 @@
-const CACHE_NAME = "clipdrop-static-v4";
-const STATIC_ASSETS = ["/", "/index.html", "/styles.css", "/app.js", "/crypto.js", "/storage.js", "/manifest.json", "/icons/icon.svg"];
+const CACHE_NAME = "clipdrop-static-v6";
+const STATIC_ASSETS = [
+  "/",
+  "/index.html",
+  "/styles.css",
+  "/app.js",
+  "/crypto.js",
+  "/sha256.js",
+  "/file-sink.js",
+  "/storage.js",
+  "/transfer-fsm.js",
+  "/transport.js",
+  "/ui.js",
+  "/manifest.json",
+  "/icons/icon.svg"
+];
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
