@@ -1,7 +1,17 @@
 import { renderQrSvg } from "./qr.js";
 
 const $ = (id) => document.getElementById(id);
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 let currentState = null;
+
+if (IS_MAC) {
+  const sendInput = $("sendInput");
+  if (sendInput) sendInput.placeholder = "输入文字发给其他电脑（⌘↩ 快捷发送）…";
+  const clipOpt = document.querySelector('#fileActionSelect option[value="clipboard_file"]');
+  if (clipOpt) clipOpt.textContent = "复制文件本体（⌘V 直接贴文件）";
+  const autoSpan = $("autostartToggle")?.parentElement?.querySelector("span");
+  if (autoSpan) autoSpan.textContent = "登录时自动静默启动进菜单栏";
+}
 
 async function api(path, options = {}) {
   const res = await fetch(path, {

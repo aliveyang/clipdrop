@@ -1,0 +1,262 @@
+name: Build & Release Desktop
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      relay_url:
+        description: "Optional default relay URL baked into all desktop binaries"
+        required: false
+        default: ""
+      version:
+        description: "Optional version override (e.g. 0.3.1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  verify-vectors:
+    name: Verify Protocol Vectors
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+
+      - name: Verify M0 crypto & filename sanitization vectors
+        run: |
+          node scripts/verify-vectors.mjs
+          cd desktop
+          go test -v ./internal/protocol
+
+  build-windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+
+      - name: Run unit tests (native amd64)
+        if: matrix.arch == 'amd64'
+        working-directory: desktop
+        shell: pwsh
+        run: go test -v ./...
+
+      - name: Build clipdrop-windows-${{ matrix.arch }}.exe
+        shell: pwsh
+        env:
+          RELAY_URL: ${{ inputs.relay_url }}
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows.ps1 `
+            -Arch "${{ matrix.arch }}" `
+            -RelayURL "$env:RELAY_URL"
+
+      - name: Smoke test binary (native amd64)
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          $outFile = Join-Path $env:RUNNER_TEMP "clipdrop-win-version.txt"
+          $p = Start-Process -FilePath ".\dist\clipdrop-windows-amd64.exe" -ArgumentList "--version" -Wait -PassThru -RedirectStandardOutput $outFile
+          $ver = (Get-Content $outFile -Raw).Trim()
+          Write-Host "Windows smoke output: $ver"
+          if ($p.ExitCode -ne 0 -or -not ($ver -match "clipdrop")) { exit 1 }
+
+      - name: Upload Windows ${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipdrop-windows-${{ matrix.arch }}
+          path: dist/clipdrop-windows-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+
+      - name: Go vet & unit tests (native amd64)
+        if: matrix.arch == 'amd64'
+        working-directory: desktop
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          go test -race -v ./...
+
+      - name: Build clipdrop-linux-${{ matrix.arch }}
+        env:
+          ARCH: ${{ matrix.arch }}
+          RELAY_URL: ${{ inputs.relay_url }}
+        run: |
+          chmod +x scripts/build-linux.sh
+          bash scripts/build-linux.sh
+
+      - name: Smoke test binary (native amd64)
+        if: matrix.arch == 'amd64'
+        run: ./dist/clipdrop-linux-amd64 --version
+
+      - name: Upload Linux ${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipdrop-linux-${{ matrix.arch }}
+          path: dist/clipdrop-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+
+      - name: Go vet & unit tests (native arm64 CGO + race)
+        if: matrix.arch == 'arm64'
+        working-directory: desktop
+        run: |
+          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go test -race -v ./...
+
+      - name: Build ClipDrop-macos-${{ matrix.arch }}.dmg & .zip
+        env:
+          ARCH: ${{ matrix.arch }}
+          RELAY_URL: ${{ inputs.relay_url }}
+          INPUT_VERSION: ${{ inputs.version }}
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-0.3.0}"
+          if [[ -z "${INPUT_VERSION:-}" && "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          export VERSION
+          chmod +x scripts/build-macos.sh
+          bash scripts/build-macos.sh
+
+      - name: Objective artifact verification
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          APP="dist/ClipDrop.app"
+          BIN="$APP/Contents/MacOS/ClipDrop"
+
+          echo "Checking Mach-O architecture and minos..."
+          LIPO_OUT="$(lipo -info "$BIN")"
+          echo "$LIPO_OUT"
+          if [[ "$ARCH" == "arm64" ]]; then
+            echo "$LIPO_OUT" | grep -q "arm64"
+          else
+            echo "$LIPO_OUT" | grep -q "x86_64"
+          fi
+          otool -l "$BIN" | grep -q "minos 12.0"
+
+          echo "Validating Info.plist..."
+          plutil -lint "$APP/Contents/Info.plist"
+          grep -q "<key>LSUIElement</key>" "$APP/Contents/Info.plist"
+
+          echo "Verifying code signature..."
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          if [[ "$ARCH" == "arm64" ]]; then
+            echo "Smoke testing native arm64 CLI..."
+            "$BIN" --version
+            TMP_DIR="$(mktemp -d /tmp/clipdrop-ci.XXXXXX)"
+            trap 'rm -rf "$TMP_DIR"' EXIT
+            PAIR_URL="$("$BIN" --print-qr --config "$TMP_DIR/config.json")"
+            echo "Generated pairing URL length: ${#PAIR_URL}"
+            [[ "$PAIR_URL" == *"/r/"*"#"* ]]
+          fi
+
+      - name: Upload macOS ${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipdrop-macos-${{ matrix.arch }}
+          path: |
+            dist/ClipDrop-macos-${{ matrix.arch }}.dmg
+            dist/ClipDrop-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  checksums-and-release:
+    name: Checksums & Tag Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    needs: [verify-vectors, build-windows, build-linux, build-macos]
+    steps:
+      - name: Download all split platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -lh
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish split packages to GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "ClipDrop $TAG" \
+              --generate-notes
+          fi

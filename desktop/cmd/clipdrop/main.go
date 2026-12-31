@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -25,6 +26,13 @@ import (
 const version = "0.3.0-gui"
 
 func main() {
+	if err := run(); err != nil {
+		log.Printf("fatal: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	var (
 		flagVersion     = flag.Bool("version", false, "print version and exit")
 		flagHeadless    = flag.Bool("headless", false, "run without GUI tray or local WebUI")
@@ -41,7 +49,7 @@ func main() {
 
 	if *flagVersion {
 		fmt.Printf("clipdrop %s (cross-platform)\n", version)
-		return
+		return nil
 	}
 
 	if envRelay := os.Getenv("CLIPDROP_RELAY"); envRelay != "" && *flagRelayURL == "" {
@@ -53,13 +61,13 @@ func main() {
 		var err error
 		cfgPath, err = config.DefaultPath()
 		if err != nil {
-			log.Fatalf("config path error: %v", err)
+			return fmt.Errorf("config path error: %w", err)
 		}
 	}
 
 	cfg, created, err := config.LoadOrCreate(cfgPath, *flagDeviceName, *flagRelayURL, *flagSaveDir)
 	if err != nil {
-		log.Fatalf("config error: %v", err)
+		return fmt.Errorf("config error: %w", err)
 	}
 	if created {
 		log.Printf("initialized new roomId=%s deviceId=%s", cfg.Pairing.RoomID, cfg.Device.DeviceID)
@@ -68,7 +76,7 @@ func main() {
 	if *flagPrintQR {
 		// Explicitly requested by user; never logged automatically.
 		fmt.Println(cfg.PairingURL())
-		return
+		return nil
 	}
 
 	// Single-instance guard in interactive GUI mode: wake existing window instead of spawning duplicates
@@ -78,14 +86,14 @@ func main() {
 		instLock, primary = singleinstance.Acquire("ClipDropSingleInstance")
 		if !primary {
 			_ = singleinstance.TryWakeExisting()
-			return
+			return nil
 		}
 		defer instLock.Release()
 	}
 
 	xfer, err := transfer.NewManager(cfg.Receive.DownloadDir, cfg.Cache.PartTTLHours, cfg.Cache.PartMaxMB)
 	if err != nil {
-		log.Fatalf("transfer manager error: %v", err)
+		return fmt.Errorf("transfer manager error: %w", err)
 	}
 	defer xfer.Close()
 
@@ -103,7 +111,7 @@ func main() {
 
 	cli, err := client.New(cfg, clipWriter, xfer)
 	if err != nil {
-		log.Fatalf("client init error: %v", err)
+		return fmt.Errorf("client init error: %w", err)
 	}
 	defer cli.Close()
 
@@ -112,13 +120,16 @@ func main() {
 
 	if *flagRevoke {
 		if err := cli.RevokeRoom(ctx); err != nil {
-			log.Fatalf("revoke failed: %v", err)
+			return fmt.Errorf("revoke failed: %w", err)
 		}
 		fmt.Println("room revoked")
-		return
+		return nil
 	}
 
-	var trayCtrl tray.Controller
+	var (
+		trayCtrl  tray.Controller
+		trayReady bool
+	)
 	if !*flagHeadless {
 		trayCtrl = tray.New()
 		var uiSrv *webui.Server
@@ -130,7 +141,7 @@ func main() {
 
 		uiSrv, err = webui.Start(cli, cfgPath, openUI, func() {
 			if trayCtrl != nil {
-				trayCtrl.SetStatus(cli.Status(), buildTooltip(cli))
+				trayCtrl.SetStatus(trayStatus(cli), buildTooltip(cli))
 			}
 		})
 		if err != nil {
@@ -162,7 +173,7 @@ func main() {
 				c.Startup.DndPaused = next
 				_ = cli.ApplyConfig(&c, false)
 				_ = config.Save(cfgPath, &c)
-				trayCtrl.SetStatus(cli.Status(), buildTooltip(cli))
+				trayCtrl.SetStatus(trayStatus(cli), buildTooltip(cli))
 			},
 			OnToggleAuto: func() {
 				next := !autostart.IsEnabled()
@@ -178,6 +189,7 @@ func main() {
 			IsAutostart: autostart.IsEnabled,
 		})
 		if trayErr == nil {
+			trayReady = true
 			defer trayCtrl.Close()
 		}
 
@@ -212,21 +224,54 @@ func main() {
 	}
 	cli.OnFile = func(savedPath string, meta protocol.PlaintextFileMeta) {
 		if trayCtrl != nil && !cli.IsDND() && cli.Config().Receive.NotifyOnReceive {
-			trayCtrl.Notify("文件已接收（可直接 Ctrl+V）", filepath.Base(savedPath))
+			trayCtrl.Notify(fmt.Sprintf("文件已接收（可直接 %s）", pasteShortcut()), filepath.Base(savedPath))
 		}
 	}
 	cli.OnStatus = func(s string) {
 		log.Printf("STATUS: %s", s)
 		if trayCtrl != nil {
-			trayCtrl.SetStatus(s, buildTooltip(cli))
+			trayCtrl.SetStatus(trayStatus(cli), buildTooltip(cli))
 		}
 	}
 
 	log.Printf("connecting relay=%s roomId=%s saveDir=%s", cfg.ActiveRelayURL(), cfg.Pairing.RoomID, cfg.Receive.DownloadDir)
-	if err := cli.Run(ctx); err != nil && ctx.Err() == nil {
-		log.Fatalf("fatal: %v", err)
+	if trayReady {
+		runErrCh := make(chan error, 1)
+		go func() {
+			err := cli.Run(ctx)
+			if err != nil && ctx.Err() == nil {
+				runErrCh <- err
+			} else {
+				runErrCh <- nil
+			}
+			stop()
+		}()
+		trayCtrl.RunLoop(ctx)
+		if err := <-runErrCh; err != nil {
+			return err
+		}
+	} else {
+		if err := cli.Run(ctx); err != nil && ctx.Err() == nil {
+			return err
+		}
 	}
 	log.Printf("clipdrop exited cleanly")
+	return nil
+}
+
+func trayStatus(cli *client.Client) string {
+	s := cli.Status()
+	if cli.IsDND() && s == "online" {
+		return "dnd"
+	}
+	return s
+}
+
+func pasteShortcut() string {
+	if runtime.GOOS == "darwin" {
+		return "⌘V"
+	}
+	return "Ctrl+V"
 }
 
 func buildTooltip(cli *client.Client) string {

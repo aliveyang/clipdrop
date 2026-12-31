@@ -7,16 +7,64 @@ import (
 	"runtime"
 )
 
+// startDetached launches a GUI helper process and reaps it asynchronously so no zombie processes accumulate.
+func startDetached(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
 // OpenAppWindow prefers launching a frameless Chromium/Edge --app window for native-like UX,
 // falling back to the OS default browser if no Chromium-based browser is found.
 func OpenAppWindow(targetURL string) error {
 	if browser := findChromiumBrowser(); browser != "" {
-		cmd := exec.Command(browser, "--app="+targetURL, "--window-size=460,720")
-		if err := cmd.Start(); err == nil {
+		profileBase, _ := os.UserConfigDir()
+		args := buildChromiumAppArgs(runtime.GOOS, targetURL, profileBase)
+		if err := startDetached(exec.Command(browser, args...)); err == nil {
 			return nil
 		}
 	}
 	return openDefaultBrowser(targetURL)
+}
+
+func buildChromiumAppArgs(goos, targetURL, profileBaseDir string) []string {
+	args := []string{"--app=" + targetURL, "--window-size=460,720"}
+	if goos == "darwin" {
+		args = append(args,
+			"--no-first-run",
+			"--no-default-browser-check",
+			"--disable-default-apps",
+		)
+		if profileBaseDir != "" {
+			profileDir := filepath.Join(profileBaseDir, "clipdrop", "webui-profile")
+			_ = os.MkdirAll(profileDir, 0o700)
+			args = append(args, "--user-data-dir="+profileDir)
+		}
+	}
+	return args
+}
+
+func darwinChromiumCandidates(homeDir string) []string {
+	rels := []string{
+		"Google Chrome.app/Contents/MacOS/Google Chrome",
+		"Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		"Brave Browser.app/Contents/MacOS/Brave Browser",
+		"Chromium.app/Contents/MacOS/Chromium",
+	}
+	out := make([]string, 0, len(rels)*2)
+	for _, r := range rels {
+		out = append(out, filepath.Join("/Applications", r))
+	}
+	if homeDir != "" {
+		for _, r := range rels {
+			out = append(out, filepath.Join(homeDir, "Applications", r))
+		}
+	}
+	return out
 }
 
 func findChromiumBrowser() string {
@@ -48,6 +96,13 @@ func findChromiumBrowser() string {
 				return p
 			}
 		}
+	case "darwin":
+		home, _ := os.UserHomeDir()
+		for _, p := range darwinChromiumCandidates(home) {
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
 	}
 	return ""
 }
@@ -55,11 +110,11 @@ func findChromiumBrowser() string {
 func openDefaultBrowser(targetURL string) error {
 	switch runtime.GOOS {
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+		return startDetached(exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL))
 	case "linux":
-		return exec.Command("xdg-open", targetURL).Start()
+		return startDetached(exec.Command("xdg-open", targetURL))
 	case "darwin":
-		return exec.Command("open", targetURL).Start()
+		return startDetached(exec.Command("open", targetURL))
 	default:
 		return nil
 	}
@@ -70,11 +125,11 @@ func OpenDirectory(dir string) error {
 	_ = os.MkdirAll(dir, 0o755)
 	switch runtime.GOOS {
 	case "windows":
-		return exec.Command("explorer.exe", dir).Start()
+		return startDetached(exec.Command("explorer.exe", dir))
 	case "linux":
-		return exec.Command("xdg-open", dir).Start()
+		return startDetached(exec.Command("xdg-open", dir))
 	case "darwin":
-		return exec.Command("open", dir).Start()
+		return startDetached(exec.Command("open", dir))
 	default:
 		return nil
 	}

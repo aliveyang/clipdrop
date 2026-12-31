@@ -153,6 +153,10 @@ func (t *winTray) Start(ctx context.Context, cb Callbacks) error {
 	return nil
 }
 
+func (t *winTray) RunLoop(ctx context.Context) {
+	<-ctx.Done()
+}
+
 func (t *winTray) SetStatus(status, tooltip string) {
 	select {
 	case <-t.stopCh:

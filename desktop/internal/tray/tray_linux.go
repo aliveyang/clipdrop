@@ -340,6 +340,10 @@ func (t *linuxTray) Notify(title, body string) {
 	}
 }
 
+func (t *linuxTray) RunLoop(ctx context.Context) {
+	<-ctx.Done()
+}
+
 func (t *linuxTray) Close() {
 	t.mu.Lock()
 	conn := t.conn

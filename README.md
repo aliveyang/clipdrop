@@ -4,7 +4,7 @@
 
 **极轻零 CGO 桌面客户端 + 零安装扫码 PWA + 零知识端到端加密（`AES-256-GCM`）的跨网快投工具**
 
-Windows · Linux · Android / iOS 浏览器三端双向互通，文字即发即贴，文件两阶段确认按需传输
+Windows · macOS · Linux · Android / iOS 浏览器全端双向互通，文字即发即贴，文件两阶段确认按需传输
 
 [![Release](https://img.shields.io/github/v/release/aliveyang/clipdrop?style=flat-square&color=0ea5e9)](https://github.com/aliveyang/clipdrop/releases)
 [![Go](https://img.shields.io/badge/Go-Zero--CGO-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
@@ -22,20 +22,21 @@ Windows · Linux · Android / iOS 浏览器三端双向互通，文字即发即�
 
 - **文字秒达剪贴板**：桌面端收到文字立即写入系统剪贴板（支持 Windows 锁屏暂存、解锁自动写入）；手机 PWA 在线时同步展示文字卡片，一键复制。
 - **文件两阶段握手确认**：发文件先广播轻量通知（文件名、大小、来源、5 分钟倒计时），**不自动落盘**；Windows、Linux、手机谁需要谁点「接收」，支持多端独立拉取，也支持发送端随时「取消分享」立即中止传输。
-- **收到文件即 `Ctrl+V`**：桌面端确认接收后自动校验 SHA-256 并保存至 `~/Downloads/ClipRelay/`，默认以**文件本体**写入系统剪贴板（Windows `CF_HDROP` / Linux `text/uri-list`），在微信、飞书、浏览器上传框直接 `Ctrl+V` 即可粘贴。
-- **极轻单文件、零运行时依赖**：Windows（~7.6 MB）与 Linux（~9.1 MB）均为纯 Go 零 CGO 单文件，无需安装 GTK / WebKit / Node 运行环境，内置原生托盘与无地址栏独立控制面板。
+- **收到文件即 `Ctrl+V` / `⌘V`**：桌面端确认接收后自动校验 SHA-256 并保存至 `~/Downloads/ClipRelay/`，默认以**文件本体**写入系统剪贴板（Windows `CF_HDROP` / macOS `NSPasteboard` `public.file-url` / Linux `text/uri-list`），在微信、飞书、Finder、浏览器上传框直接 `Ctrl+V` / `⌘V` 即可粘贴。
+- **极轻单文件 / 原生菜单栏体验**：Windows（~7.6 MB）与 Linux（~9.1 MB）为纯 Go 零 CGO 单文件（按 `amd64` / `arm64` 分包）；macOS 为原生 AppKit / `NSPasteboard` `.app`（按 Apple Silicon `arm64` 与 Intel `amd64` 独立分包，无 Dock 图标静默驻留菜单栏）。
 - **零知识端到端加密**：房间主密钥 `K` 仅存于配对链接 `#` 片段与本地设备中，中继只转发密文、零落盘存储。
 
-### 三端能力一览
+### 全端能力一览
 
-| 能力 | Windows 桌面端 | Linux 桌面端 | 手机 / 网页 PWA |
-| :--- | :---: | :---: | :---: |
-| 发送文字 / 剪贴板 | ✅ | ✅ | ✅（含粘贴并发送、系统分享菜单） |
-| 接收文字 | ✅ 自动写剪贴板 | ✅ 自动写剪贴板 | ✅ 实时卡片 + 一键复制 |
-| 发送文件（Offer → 按需推送） | ✅ 最高 200 MB | ✅ 最高 200 MB | ✅ 最高 200 MB |
-| 接收文件（手动确认后下载） | ✅ 自动落盘 + 写剪贴板 | ✅ 自动落盘 + 写剪贴板 | ✅ 浏览器下载（>50 MB 内存提醒） |
-| 系统托盘与桌面通知 | ✅ 原生 Win32 托盘 | ✅ 纯 Go DBus 托盘 | —（支持添加到主屏幕） |
-| 离线文本暂存队列 | — | — | ✅ IndexedDB 加密暂存 |
+| 能力 | Windows 桌面端 | macOS 桌面端 | Linux 桌面端 | 手机 / 网页 PWA |
+| :--- | :---: | :---: | :---: | :---: |
+| 发送文字 / 剪贴板 | ✅ | ✅ | ✅ | ✅（含粘贴并发送、系统分享菜单） |
+| 接收文字 | ✅ 自动写剪贴板（含锁屏暂存） | ✅ 自动写剪贴板（含锁屏暂存） | ✅ 自动写剪贴板 | ✅ 实时卡片 + 一键复制 |
+| 发送文件（Offer → 按需推送） | ✅ 最高 200 MB | ✅ 最高 200 MB | ✅ 最高 200 MB | ✅ 最高 200 MB |
+| 接收文件（手动确认后下载） | ✅ 落盘 + `Ctrl+V` 贴本体 | ✅ 落盘 + `⌘V` 贴本体 | ✅ 落盘 + `Ctrl+V` 贴本体 | ✅ 浏览器下载（>50 MB 内存提醒） |
+| 系统托盘与桌面通知 | ✅ 原生 Win32 托盘 | ✅ 原生 AppKit 菜单栏 + 通知中心 | ✅ 纯 Go DBus 托盘 | —（支持添加到主屏幕） |
+| 下载文件安全隔离 | ✅ NTFS `:Zone.Identifier` | ✅ `com.apple.quarantine` xattr | — | — |
+| 离线文本暂存队列 | — | — | — | ✅ IndexedDB 加密暂存 |
 
 ---
 
@@ -84,12 +85,17 @@ Copy-Item wrangler.toml wrangler.local.toml
 npm run deploy:local
 ```
 
-### 第 2 步：启动桌面客户端（Windows / Linux）
+### 第 2 步：启动桌面客户端（Windows / macOS / Linux）
 
-前往 [Releases](https://github.com/aliveyang/clipdrop/releases) 下载对应平台的单文件二进制：
+前往 [Releases](https://github.com/aliveyang/clipdrop/releases) 或 GitHub Actions 产物下载对应平台安装包：
 
-- **Windows**：双击 `clipdrop-windows-amd64.exe` 即可运行（无黑框，常驻托盘）。
-- **Linux**：
+- **Windows**：双击 `clipdrop-windows-amd64.exe`（或 ARM64 设备的 `clipdrop-windows-arm64.exe`）即可运行（无黑框，常驻托盘）。
+- **macOS**：按芯片下载对应分包（Apple Silicon 选 `ClipDrop-macos-arm64.dmg`，Intel 选 `ClipDrop-macos-amd64.dmg`），将 `ClipDrop.app` 拖入 `Applications` 后启动（静默驻留顶部菜单栏，无 Dock 图标）。
+  > 未经过 Apple 公证（ad-hoc 签名）的版本首次运行如遇“无法验证开发者/已损坏”提示，可执行一次：
+  > ```bash
+  > xattr -dr com.apple.quarantine /Applications/ClipDrop.app
+  > ```
+- **Linux**：按架构下载 `clipdrop-linux-amd64` 或 `clipdrop-linux-arm64`：
   ```bash
   chmod +x clipdrop-linux-amd64
   ./clipdrop-linux-amd64
@@ -151,7 +157,7 @@ ClipDrop 采用**零知识加密 + 最小权限凭证隔离**设计：
 
 - **零落盘中继**：Durable Object 仅在内存中转发 WebSocket 帧与 ACK，不缓存任何消息或文件；设备离线直接返回 `409 DEVICE_OFFLINE`。
 - **防未授权写盘**：接收端仅接受用户已点击「接收」的 `fileId`，任何未经确认的 `file-meta` / `file-chunk` 一律拒收（`NOT_ACCEPTED`）。
-- **防本地跨站与文件投毒**：桌面内嵌 WebUI 仅监听 `127.0.0.1` 随机端口并校验 `Host`/`Origin`/`HttpOnly; SameSite=Strict` Cookie；落地文件执行跨平台文件名清洗与 Windows NTFS Mark-of-the-Web（`:Zone.Identifier`）标记。
+- **防本地跨站与文件投毒**：桌面内嵌 WebUI 仅监听 `127.0.0.1` 随机端口并校验 `Host`/`Origin`/`HttpOnly; SameSite=Strict` Cookie；落地文件执行跨平台文件名清洗，并写入 Windows NTFS Mark-of-the-Web（`:Zone.Identifier`）与 macOS `com.apple.quarantine` 隔离属性。
 - **不可导出密钥**：手机 PWA 以 `extractable: false` 将 `CryptoKey` 持久化至 IndexedDB，降低 XSS 窃取风险。
 
 ---
@@ -164,17 +170,23 @@ ClipDrop 采用**零知识加密 + 最小权限凭证隔离**设计：
 ### 构建单文件二进制
 
 ```powershell
-# Windows（生成 dist/clipdrop-windows-amd64.exe）
+# Windows（默认生成 dist/clipdrop-windows-amd64.exe，支持 -Arch amd64 / arm64）
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
-# 可选：构建时预置默认中继地址
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -RelayURL "https://your-worker.workers.dev"
+# 可选：指定架构与预置默认中继地址
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Arch arm64 -RelayURL "https://your-worker.workers.dev"
 ```
 
 ```bash
-# Linux（纯 Go 零 CGO，支持跨平台编译）
+# Linux（纯 Go 零 CGO，支持跨平台编译与 ARCH=amd64 / arm64 分包）
 bash scripts/build-linux.sh
-# 可选：构建时预置默认中继地址
-RELAY_URL="https://your-worker.workers.dev" bash scripts/build-linux.sh
+# 可选：指定架构与预置默认中继地址
+ARCH=arm64 RELAY_URL="https://your-worker.workers.dev" bash scripts/build-linux.sh
+```
+
+```bash
+# macOS（需在 macOS 或 GitHub Actions macos-14 runner 上构建，支持 ARCH=arm64 / amd64 / universal）
+ARCH=arm64 bash scripts/build-macos.sh
+ARCH=amd64 bash scripts/build-macos.sh
 ```
 
 ### 运行测试

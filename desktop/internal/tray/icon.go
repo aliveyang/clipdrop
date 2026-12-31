@@ -95,3 +95,92 @@ func iconARGB32NetworkOrder(status string) []byte {
 	}
 	return out
 }
+
+// renderTemplateIconRGBA creates a 36x36 (@2x for 18x18pt) monochrome black-on-transparent
+// template icon suitable for macOS NSStatusBar (isTemplate = YES).
+func renderTemplateIconRGBA(status string) *image.RGBA {
+	const size = 36
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	black := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	clear := color.RGBA{R: 0, G: 0, B: 0, A: 0}
+
+	// Arrow shaft (centered x=16..19, y=5..19)
+	for y := 5; y <= 19; y++ {
+		for x := 16; x <= 19; x++ {
+			img.SetRGBA(x, y, black)
+		}
+	}
+	// Downward arrowhead (y=16..23)
+	for row := 0; row < 8; row++ {
+		y := 16 + row
+		for x := 10 + row; x <= 25-row; x++ {
+			img.SetRGBA(x, y, black)
+		}
+	}
+	// U-shaped receiver tray at bottom: crisp vertical side arms with flat-rounded tops
+	// (x=5..7 and x=28..30, y=21..27) seamlessly joining a bottom-rounded base (y=25..31).
+	for y := 21; y <= 27; y++ {
+		for x := 5; x <= 7; x++ {
+			img.SetRGBA(x, y, black)
+		}
+		for x := 28; x <= 30; x++ {
+			img.SetRGBA(x, y, black)
+		}
+	}
+	// Smooth 1px bevel on top tips of both U-arms for Retina crispness
+	img.SetRGBA(5, 21, clear)
+	img.SetRGBA(30, 21, clear)
+	for y := 25; y <= 31; y++ {
+		for x := 5; x <= 30; x++ {
+			if !insideRoundedRect(x, y, 5, 20, 30, 31, 4) {
+				continue
+			}
+			isWall := x <= 7 || x >= 28 || y >= 29
+			if isWall {
+				img.SetRGBA(x, y, black)
+			}
+		}
+	}
+
+	// Status badge in top-right corner for DND / locked states
+	switch status {
+	case "dnd":
+		// Crisp circular dot with 1px transparent cutout halo
+		const cx, cy = 29, 7
+		for y := cy - 5; y <= cy+5; y++ {
+			for x := cx - 5; x <= cx+5; x++ {
+				if x < 0 || x >= size || y < 0 || y >= size {
+					continue
+				}
+				d2 := (x-cx)*(x-cx) + (y-cy)*(y-cy)
+				if d2 <= 20 {
+					img.SetRGBA(x, y, clear)
+				}
+				if d2 <= 10 {
+					img.SetRGBA(x, y, black)
+				}
+			}
+		}
+	case "locked":
+		// Hollow square indicator at top-right
+		for y := 3; y <= 11; y++ {
+			for x := 25; x <= 33; x++ {
+				if x >= 26 && x <= 32 && y >= 4 && y <= 10 {
+					if x <= 27 || x >= 31 || y <= 5 || y >= 9 {
+						img.SetRGBA(x, y, black)
+					} else {
+						img.SetRGBA(x, y, clear)
+					}
+				}
+			}
+		}
+	}
+
+	return img
+}
+
+func templateIconPNGBytes(status string) []byte {
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, renderTemplateIconRGBA(status))
+	return buf.Bytes()
+}
