@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#0f172a" />
+    <title>跨端快投</title>
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot" id="statusDot" aria-hidden="true"></span>
+          <h1>跨端快投</h1>
+        </div>
+        <span class="status-text" id="statusText">初始化中…</span>
+      </header>
+
+      <section id="pairingPrompt" class="card hidden" aria-live="polite">
+        <h2>绑定电脑</h2>
+        <p id="pairingReason">
+          请用手机扫描电脑托盘上的配对二维码。如从主屏幕独立应用打开且提示未绑定（iOS 隔离存储），请在下面粘贴完整配对链接或重新扫码一次。
+        </p>
+        <input id="pairingUrlInput" type="url" placeholder="https://.../r/<roomId>#<key>" autocomplete="off" />
+        <div class="row">
+          <button id="bindBtn" class="btn primary" type="button">绑定</button>
+        </div>
+      </section>
+
+      <section id="composer" class="card hidden">
+        <label class="sr-only" for="textInput">语音或文本内容</label>
+        <textarea
+          id="textInput"
+          rows="6"
+          placeholder="点击这里用输入法语音说话，或直接粘贴文字…"
+          enterkeyhint="send"
+        ></textarea>
+
+        <div class="actions">
+          <button id="sendTextBtn" class="btn primary" type="button">发送文字</button>
+          <label class="btn secondary file-btn" for="fileInput">
+            选图 / 文件
+            <input id="fileInput" type="file" hidden />
+          </label>
+        </div>
+
+        <div class="sub-actions">
+          <button id="testSendBtn" class="btn link" type="button">发送测试文本</button>
+          <button id="retryQueueBtn" class="btn link hidden" type="button">补发离线队列 (<span id="queueCount">0</span>)</button>
+          <button id="resetPairBtn" class="btn link danger" type="button">重新绑定</button>
+        </div>
+
+        <div id="progressWrap" class="progress hidden" aria-live="polite">
+          <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+          <span id="progressText">准备中…</span>
+        </div>
+
+        <p id="feedback" class="feedback" aria-live="polite"></p>
+      </section>
+
+      <footer class="foot">
+        <span id="deviceInfo">零知识端到端加密 · 大文件传输时请保持亮屏</span>
+      </footer>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
