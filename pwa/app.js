@@ -661,8 +661,7 @@ async function initPairing() {
     if (pendingShare.files.length > 0) {
       const file = pendingShare.files[0];
       setFeedback(`已载入分享文件：${file.name || "文件"}`, "ok");
-      // Defer slightly so WS connects before sending the encrypted file-offer
-      setTimeout(() => handleFileSelect(file), 600);
+      waitForWsOpen(3000).then(() => handleFileSelect(file));
     } else if (pendingShare.text) {
       setFeedback("已载入分享内容，点「发送」即可投递", "ok");
     }
@@ -684,12 +683,31 @@ async function initPairing() {
   $("textInput").focus();
 }
 
+function waitForWsOpen(timeoutMs = 3000) {
+  if (wsSession.isOpen()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const timer = setInterval(() => {
+      if (wsSession.isOpen() || Date.now() - start >= timeoutMs) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 100);
+  });
+}
+
+let lastVisibilityRefreshTs = 0;
+
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && state.cryptoKey && state.pwaAuthToken) {
     if (!wsSession.isOpen()) {
       wsSession.connect(getAuth());
     }
-    refreshRoomStatus();
+    const now = Date.now();
+    if (now - lastVisibilityRefreshTs >= 1500) {
+      lastVisibilityRefreshTs = now;
+      refreshRoomStatus();
+    }
   }
 });
 

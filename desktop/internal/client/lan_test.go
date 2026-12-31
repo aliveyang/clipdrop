@@ -237,3 +237,77 @@ func TestLANUnreachableFallsBackToRelay(t *testing.T) {
 		t.Fatalf("expected 1 relay hit, got %d", relayHits.Load())
 	}
 }
+
+func TestLANPayloadTooLargeReturns413(t *testing.T) {
+	receiver, recvCfg, _ := makeLANTestClient(t, "recv413", nil)
+	addr, err := receiver.StartLANServer("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("StartLANServer: %v", err)
+	}
+	defer receiver.StopLANServer()
+
+	oversized := bytes.Repeat([]byte("a"), lanMaxTextBytes+1)
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/api/lan/send", bytes.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-PC-Auth-Token", recvCfg.Pairing.PCAuthToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", resp.StatusCode)
+	}
+}
+
+func TestLAN4xxDoesNotFallbackToRelay(t *testing.T) {
+	var relayHits atomic.Int32
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relayHits.Add(1)
+		http.Error(w, "unexpected relay fallback", http.StatusInternalServerError)
+	}))
+	defer relay.Close()
+
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/lan/ping" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"code":"RATE_LIMITED"}`))
+	}))
+	defer lanSrv.Close()
+
+	sender, senderCfg, _ := makeLANTestClient(t, "sender4xx", nil)
+	senderCfg.Transport.CustomRelayURL = relay.URL
+	senderCfg.Transport.RelayMode = "custom"
+	_ = sender.ApplyConfig(senderCfg, false)
+	sender.SetLANPeerEndpoint("dev-peer-429", lanSrv.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := sender.SendText(ctx, "rate limit test", "dev-peer-429")
+	if err == nil {
+		t.Fatal("expected RateLimitError from LAN peer, got nil")
+	}
+	if relayHits.Load() != 0 {
+		t.Fatalf("expected 0 relay hits on 429 from LAN peer, got %d", relayHits.Load())
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	if got := parseRetryAfter(""); got != time.Second {
+		t.Fatalf("empty: got %v want 1s", got)
+	}
+	if got := parseRetryAfter("5"); got != 5*time.Second {
+		t.Fatalf("5s: got %v want 5s", got)
+	}
+	if got := parseRetryAfter("120"); got != 30*time.Second {
+		t.Fatalf("cap 120: got %v want 30s", got)
+	}
+	if got := parseRetryAfter("invalid"); got != time.Second {
+		t.Fatalf("invalid: got %v want 1s", got)
+	}
+}

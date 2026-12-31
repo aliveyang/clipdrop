@@ -105,8 +105,8 @@ func (c *Client) postJSONEnvelope(ctx context.Context, relayURL, token string, e
 	if err != nil {
 		return nil, err
 	}
-	if res, ok := c.trySendLANJSON(ctx, env.TargetDeviceID, token, raw); ok {
-		return res, nil
+	if res, lanErr, handled := c.trySendLANJSON(ctx, env.TargetDeviceID, token, raw); handled {
+		return res, lanErr
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, relayURL+"/api/send", bytes.NewReader(raw))
 	if err != nil {
@@ -127,8 +127,8 @@ func (c *Client) postBinaryChunk(
 	iv, ct []byte,
 ) (*SendResult, error) {
 	ivB64 := base64.RawURLEncoding.EncodeToString(iv)
-	if res, ok := c.trySendLANBinaryChunk(ctx, targetDeviceID, token, roomID, deviceID, msgID, fileID, chunkIndex, totalChunks, ts, ivB64, ct); ok {
-		return res, nil
+	if res, lanErr, handled := c.trySendLANBinaryChunk(ctx, targetDeviceID, token, roomID, deviceID, msgID, fileID, chunkIndex, totalChunks, ts, ivB64, ct); handled {
+		return res, lanErr
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, relayURL+"/api/send", bytes.NewReader(ct))
 	if err != nil {

@@ -298,7 +298,7 @@ func (c *Client) handleTextPayload(payload []byte, ws *WSConn, ack func(msgID, s
 			ack(env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
-		c.handleFileAccept(ws, &env, acc)
+		c.handleFileAcceptWithAck(ack, &env, acc)
 
 	case "file-cancel":
 		var cancelMsg protocol.PlaintextFileCancel
@@ -315,7 +315,7 @@ func (c *Client) handleTextPayload(payload []byte, ws *WSConn, ack func(msgID, s
 			ack(env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
-		c.handleFileMeta(ws, &env, meta)
+		c.handleFileMetaWithAck(ack, &env, meta)
 
 	case "file-chunk":
 		c.processDecryptedChunkWithAck(ack, &env, plain)

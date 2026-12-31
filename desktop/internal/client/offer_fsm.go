@@ -340,30 +340,36 @@ func (c *Client) handleIncomingOffer(env *protocol.Envelope, offer protocol.Plai
 }
 
 func (c *Client) handleFileAccept(ws *WSConn, env *protocol.Envelope, acc protocol.PlaintextFileAccept) {
+	c.handleFileAcceptWithAck(func(msgID, status, code string) {
+		c.sendAck(ws, msgID, status, code)
+	}, env, acc)
+}
+
+func (c *Client) handleFileAcceptWithAck(ack func(msgID, status, code string), env *protocol.Envelope, acc protocol.PlaintextFileAccept) {
 	receiverID := acc.ReceiverDeviceID
 	if receiverID == "" {
 		receiverID = env.DeviceID
 	}
 	if receiverID == "" {
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
 	c.mu.Lock()
 	st, ok := c.outgoingOffers[acc.FileID]
 	if !ok || st.cancelled {
 		c.mu.Unlock()
-		c.sendAck(ws, env.MsgID, "error", "OFFER_CANCELLED")
+		ack(env.MsgID, "error", "OFFER_CANCELLED")
 		return
 	}
 	if time.Now().UnixMilli() > st.meta.ExpiresAt {
 		c.mu.Unlock()
-		c.sendAck(ws, env.MsgID, "error", "OFFER_EXPIRED")
+		ack(env.MsgID, "error", "OFFER_EXPIRED")
 		return
 	}
 	// Deduplicate concurrent accept from the same receiver to prevent part-file clobbering.
 	if _, alreadyStreaming := st.cancelFuncs[receiverID]; alreadyStreaming {
 		c.mu.Unlock()
-		c.sendAck(ws, env.MsgID, "ok", "")
+		ack(env.MsgID, "ok", "")
 		return
 	}
 	// Atomically reserve transfer slot under lock so cleanupExpiredOffers cannot remove ownedTempDir
@@ -373,11 +379,17 @@ func (c *Client) handleFileAccept(ws *WSConn, env *protocol.Envelope, acc protoc
 	st.cancelFuncs[transferKey] = cancel
 	c.mu.Unlock()
 
-	c.sendAck(ws, env.MsgID, "ok", "")
+	ack(env.MsgID, "ok", "")
 	go c.streamOfferToPeer(st, receiverID, transferKey, tCtx, cancel)
 }
 
 func (c *Client) handleFileMeta(ws *WSConn, env *protocol.Envelope, meta protocol.PlaintextFileMeta) {
+	c.handleFileMetaWithAck(func(msgID, status, code string) {
+		c.sendAck(ws, msgID, status, code)
+	}, env, meta)
+}
+
+func (c *Client) handleFileMetaWithAck(ack func(msgID, status, code string), env *protocol.Envelope, meta protocol.PlaintextFileMeta) {
 	c.mu.Lock()
 	offer, ok := c.incomingOffers[meta.FileID]
 	accepted := ok && isAcceptableState(offer.Status)
@@ -387,16 +399,16 @@ func (c *Client) handleFileMeta(ws *WSConn, env *protocol.Envelope, meta protoco
 	}
 	c.mu.Unlock()
 	if !accepted {
-		c.sendAck(ws, env.MsgID, "error", "NOT_ACCEPTED")
+		ack(env.MsgID, "error", "NOT_ACCEPTED")
 		return
 	}
 	if err := c.xfer.RegisterMeta(meta); err != nil {
 		log.Printf("REGISTER_META_ERROR fileId=%s: %v", meta.FileID, err)
 		c.handleIncomingCancel(meta.FileID, "文件元信息校验失败")
-		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+		ack(env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
-	c.sendAck(ws, env.MsgID, "ok", "")
+	ack(env.MsgID, "ok", "")
 }
 
 func (c *Client) handleIncomingCancel(fileID, reason string) {

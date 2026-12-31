@@ -63,6 +63,9 @@ func (c *Client) StartLANServer(listenAddr string) (string, error) {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	c.mu.Lock()
@@ -260,6 +263,16 @@ func writeLANJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// lanProbeHTTPClient reuses keep-alive TCP connections for peer LAN probes.
+var lanProbeHTTPClient = &http.Client{
+	Timeout: lanProbeTimeout,
+	Transport: &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	},
+}
+
 func (c *Client) probeLANPeer(ctx context.Context, endpoint, token string) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, lanProbeTimeout)
 	defer cancel()
@@ -268,8 +281,7 @@ func (c *Client) probeLANPeer(ctx context.Context, endpoint, token string) bool 
 		return false
 	}
 	req.Header.Set("X-PC-Auth-Token", token)
-	cli := &http.Client{Timeout: lanProbeTimeout}
-	resp, err := cli.Do(req)
+	resp, err := lanProbeHTTPClient.Do(req)
 	if err != nil {
 		return false
 	}
@@ -277,16 +289,33 @@ func (c *Client) probeLANPeer(ctx context.Context, endpoint, token string) bool 
 	return resp.StatusCode == http.StatusOK
 }
 
-func (c *Client) trySendLANJSON(ctx context.Context, targetDeviceID, token string, raw []byte) (*SendResult, bool) {
+// shouldFallbackFromLAN returns true only on network/transport errors or 5xx responses,
+// avoiding duplicate relay retries on explicit 4xx business/auth/rate-limit rejections.
+func shouldFallbackFromLAN(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rlErr *RateLimitError
+	if errors.As(err, &rlErr) {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "(HTTP 4") || strings.Contains(msg, "不在线") {
+		return false
+	}
+	return true
+}
+
+func (c *Client) trySendLANJSON(ctx context.Context, targetDeviceID, token string, raw []byte) (*SendResult, error, bool) {
 	endpoint := c.getLANPeerEndpoint(targetDeviceID)
 	if endpoint == "" || !c.probeLANPeer(ctx, endpoint, token) {
-		return nil, false
+		return nil, nil, false
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, lanSendClientTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(sendCtx, http.MethodPost, endpoint+"/api/lan/send", bytes.NewReader(raw))
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
@@ -294,9 +323,12 @@ func (c *Client) trySendLANJSON(ctx context.Context, targetDeviceID, token strin
 	}
 	res, err := c.doSendRequest(req)
 	if err != nil {
-		return nil, false
+		if shouldFallbackFromLAN(err) {
+			return nil, nil, false
+		}
+		return nil, err, true
 	}
-	return res, true
+	return res, nil, true
 }
 
 func (c *Client) trySendLANBinaryChunk(
@@ -306,16 +338,16 @@ func (c *Client) trySendLANBinaryChunk(
 	ts int64,
 	ivB64 string,
 	ct []byte,
-) (*SendResult, bool) {
+) (*SendResult, error, bool) {
 	endpoint := c.getLANPeerEndpoint(targetDeviceID)
 	if endpoint == "" || !c.probeLANPeer(ctx, endpoint, token) {
-		return nil, false
+		return nil, nil, false
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, lanSendClientTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(sendCtx, http.MethodPost, endpoint+"/api/lan/send", bytes.NewReader(ct))
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if token != "" {
@@ -338,9 +370,12 @@ func (c *Client) trySendLANBinaryChunk(
 	}
 	res, err := c.doSendRequest(req)
 	if err != nil {
-		return nil, false
+		if shouldFallbackFromLAN(err) {
+			return nil, nil, false
+		}
+		return nil, err, true
 	}
-	return res, true
+	return res, nil, true
 }
 
 func (c *Client) String() string {
