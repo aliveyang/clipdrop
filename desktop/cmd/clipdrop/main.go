@@ -23,7 +23,7 @@ import (
 	"clipdrop/desktop/internal/webui"
 )
 
-const version = "0.3.0-gui"
+const version = "0.4.0-gui"
 
 func main() {
 	if err := run(); err != nil {
