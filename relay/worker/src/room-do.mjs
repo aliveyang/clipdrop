@@ -90,6 +90,14 @@ export class RoomDO {
     return constantTimeEqual(candidateHash, storedHash);
   }
 
+  async _verifyAnyAuthToken(request) {
+    const pcToken = request.headers.get("X-PC-Auth-Token") || "";
+    if (pcToken && (await this._verifyToken(pcToken))) return true;
+    const pwaToken = request.headers.get("X-PWA-Auth-Token") || "";
+    if (pwaToken && (await this._verifyPwaToken(pwaToken))) return true;
+    return false;
+  }
+
   _extractPwaProtocolToken(request) {
     const raw = request.headers.get("Sec-WebSocket-Protocol") || "";
     const parts = raw
@@ -129,6 +137,15 @@ export class RoomDO {
       return this._handleSend(request);
     }
     if (request.method === "GET" && pathname === "/api/room/status") {
+      if (await this._isRevoked()) {
+        return errorResponse("ROOM_NOT_FOUND", 404, "Room has been revoked");
+      }
+      if (!(await this._getAuthHash())) {
+        return errorResponse("ROOM_NOT_FOUND", 404, "Room not found");
+      }
+      if (!(await this._verifyAnyAuthToken(request))) {
+        return errorResponse("UNAUTHORIZED", 403, "Missing or invalid auth token");
+      }
       const sockets = this._activeSockets();
       const devices = sockets.map((ws) => {
         const meta = ws.deserializeAttachment() || {};
@@ -284,6 +301,9 @@ export class RoomDO {
     }
     if (!(await this._getAuthHash())) {
       return errorResponse("ROOM_NOT_FOUND", 404, "Room not found");
+    }
+    if (!(await this._verifyAnyAuthToken(request))) {
+      return errorResponse("UNAUTHORIZED", 403, "Missing or invalid auth token");
     }
 
     const sockets = this._activeSockets();

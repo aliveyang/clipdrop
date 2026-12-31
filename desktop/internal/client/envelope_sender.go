@@ -35,12 +35,38 @@ func chooseChunkSize(fileSize int64) int {
 
 // sendEncryptedEnvelope marshals plaintext, computes canonical AAD, encrypts with AES-256-GCM,
 // and posts the resulting JSON envelope to /api/send.
+// RateLimitError carries the server's Retry-After delay (capped) for HTTP 429 responses.
+type RateLimitError struct {
+	RetryAfter time.Duration
+	Body       string
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("发送失败 (HTTP 429): %s", e.Body)
+}
+
+func parseRetryAfter(headerVal string) time.Duration {
+	const (
+		defaultDelay = time.Second
+		maxDelay     = 30 * time.Second
+	)
+	secs, err := strconv.Atoi(strings.TrimSpace(headerVal))
+	if err != nil || secs <= 0 {
+		return defaultDelay
+	}
+	d := time.Duration(secs) * time.Second
+	if d > maxDelay {
+		return maxDelay
+	}
+	return d
+}
+
 func (c *Client) sendEncryptedEnvelope(
 	ctx context.Context,
 	msgType, fileID, targetDeviceID string,
 	plaintext any,
 ) (*SendResult, string, int64, error) {
-	relayURL, roomID, deviceID, _, _, _, key := c.snapshotAuth()
+	relayURL, roomID, deviceID, _, token, _, key := c.snapshotAuth()
 	msgID := randomID(12)
 	ts := time.Now().UnixMilli()
 
@@ -70,11 +96,11 @@ func (c *Client) sendEncryptedEnvelope(
 		IV:             base64.RawURLEncoding.EncodeToString(iv),
 		Ciphertext:     base64.RawURLEncoding.EncodeToString(ct),
 	}
-	res, err := c.postJSONEnvelope(ctx, relayURL, env)
+	res, err := c.postJSONEnvelope(ctx, relayURL, token, env)
 	return res, msgID, ts, err
 }
 
-func (c *Client) postJSONEnvelope(ctx context.Context, relayURL string, env protocol.Envelope) (*SendResult, error) {
+func (c *Client) postJSONEnvelope(ctx context.Context, relayURL, token string, env protocol.Envelope) (*SendResult, error) {
 	raw, err := json.Marshal(env)
 	if err != nil {
 		return nil, err
@@ -84,12 +110,15 @@ func (c *Client) postJSONEnvelope(ctx context.Context, relayURL string, env prot
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("X-PC-Auth-Token", token)
+	}
 	return c.doSendRequest(req)
 }
 
 func (c *Client) postBinaryChunk(
 	ctx context.Context,
-	relayURL, roomID, deviceID, targetDeviceID, msgID, fileID string,
+	relayURL, token, roomID, deviceID, targetDeviceID, msgID, fileID string,
 	chunkIndex, totalChunks int,
 	ts int64,
 	iv, ct []byte,
@@ -99,6 +128,9 @@ func (c *Client) postBinaryChunk(
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	if token != "" {
+		req.Header.Set("X-PC-Auth-Token", token)
+	}
 	req.Header.Set("X-Envelope-Version", "1")
 	req.Header.Set("X-Msg-Type", "file-chunk")
 	req.Header.Set("X-Room-Id", roomID)
@@ -126,6 +158,12 @@ func (c *Client) doSendRequest(req *http.Request) (*SendResult, error) {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusConflict {
 		return nil, errors.New("目标设备当前不在线")
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, &RateLimitError{
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			Body:       strings.TrimSpace(string(body)),
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("发送失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))

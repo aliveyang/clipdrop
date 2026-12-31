@@ -104,11 +104,41 @@ test("RoomDO registers room, rejects wrong token with 403, forwards text + binar
   );
   assert.equal(badWsRes.status, 403);
 
+  // 3b. Unauthenticated / wrong-token /api/send and /api/room/status -> 403 UNAUTHORIZED
+  const unauthStatus = await room.fetch(new Request(`https://relay.test/api/room/status?roomId=${roomId}`));
+  assert.equal(unauthStatus.status, 403);
+  assert.equal((await unauthStatus.json()).code, "UNAUTHORIZED");
+
+  const wrongStatus = await room.fetch(
+    new Request(`https://relay.test/api/room/status?roomId=${roomId}`, {
+      headers: { "X-PC-Auth-Token": wrongToken }
+    })
+  );
+  assert.equal(wrongStatus.status, 403);
+
+  const unauthSend = await room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        v: 1,
+        type: "text",
+        roomId,
+        msgId: "msg-unauth-0001",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  assert.equal(unauthSend.status, 403);
+  assert.equal((await unauthSend.json()).code, "UNAUTHORIZED");
+
   // 4. Send when offline -> 409 DEVICE_OFFLINE
   const offlineRes = await room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
       body: JSON.stringify({
         v: 1,
         type: "text",
@@ -131,7 +161,7 @@ test("RoomDO registers room, rejects wrong token with 403, forwards text + binar
   const sendPromise = room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
       body: JSON.stringify({
         v: 1,
         type: "text",
@@ -157,6 +187,7 @@ test("RoomDO registers room, rejects wrong token with 403, forwards text + binar
     new Request("https://relay.test/api/send", {
       method: "POST",
       headers: {
+        "X-PC-Auth-Token": token,
         "Content-Type": "application/octet-stream",
         "X-Envelope-Version": "1",
         "X-Msg-Type": "file-chunk",
@@ -259,7 +290,7 @@ test("RoomDO excludes senderDeviceId to prevent loopback and supports targetDevi
   const p = room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
       body: JSON.stringify({
         v: 1,
         type: "text",
@@ -286,7 +317,7 @@ test("RoomDO excludes senderDeviceId to prevent loopback and supports targetDevi
   const miss = await room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
       body: JSON.stringify({
         v: 1,
         type: "text",
@@ -353,8 +384,21 @@ test("RoomDO enforces PWA token on /ws/pwa, forwards file-offer/accept/cancel, a
   ctx.acceptWebSocket(wsPwa);
   wsPwa.serializeAttachment({ roomId, deviceId: "pwa-phone-001", name: "iPhone", kind: "pwa", status: "online" });
 
-  // Verify room status includes kind
-  const stRes = await room.fetch(new Request(`https://relay.test/api/room/status?roomId=${roomId}`));
+  // Verify room status rejects missing/wrong PWA token, allows valid PWA token
+  const stUnauth = await room.fetch(new Request(`https://relay.test/api/room/status?roomId=${roomId}`));
+  assert.equal(stUnauth.status, 403);
+  const stWrongPwa = await room.fetch(
+    new Request(`https://relay.test/api/room/status?roomId=${roomId}`, {
+      headers: { "X-PWA-Auth-Token": wrongPwaToken }
+    })
+  );
+  assert.equal(stWrongPwa.status, 403);
+  const stRes = await room.fetch(
+    new Request(`https://relay.test/api/room/status?roomId=${roomId}`, {
+      headers: { "X-PWA-Auth-Token": pwaToken }
+    })
+  );
+  assert.equal(stRes.status, 200);
   const stJson = await stRes.json();
   assert.equal(stJson.onlineCount, 2);
   assert.equal(stJson.devices.find((d) => d.deviceId === "pwa-phone-001").kind, "pwa");
@@ -363,7 +407,7 @@ test("RoomDO enforces PWA token on /ws/pwa, forwards file-offer/accept/cancel, a
   const offerP = room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": pcToken },
       body: JSON.stringify({
         v: 1,
         type: "file-offer",
@@ -383,11 +427,11 @@ test("RoomDO enforces PWA token on /ws/pwa, forwards file-offer/accept/cancel, a
   await room.webSocketMessage(wsPwa, JSON.stringify({ v: 1, type: "ack", msgId: "offer-msg-0001", status: "ok" }));
   assert.equal((await (await offerP).json()).delivered, 1);
 
-  // Forward file-accept from pwa -> desktop
+  // Forward file-accept from pwa -> desktop (using PWA auth token)
   const accP = room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PWA-Auth-Token": pwaToken },
       body: JSON.stringify({
         v: 1,
         type: "file-accept",
@@ -440,7 +484,7 @@ test("RoomDO rejects duplicate in-flight msgId and preserves pendingAcks invaria
   const firstP = room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
       body: JSON.stringify({
         v: 1,
         type: "text",
@@ -458,7 +502,7 @@ test("RoomDO rejects duplicate in-flight msgId and preserves pendingAcks invaria
   const dupRes = await room.fetch(
     new Request("https://relay.test/api/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
       body: JSON.stringify({
         v: 1,
         type: "text",
@@ -486,7 +530,7 @@ test("RoomDO rejects duplicate in-flight msgId and preserves pendingAcks invaria
     const p = room.fetch(
       new Request("https://relay.test/api/send", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
         body: JSON.stringify({
           v: 1,
           type: "text",

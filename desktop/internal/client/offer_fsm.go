@@ -480,7 +480,7 @@ func (c *Client) streamFileBytes(ctx context.Context, filePath string, meta prot
 		return err
 	}
 
-	relayURL, roomID, deviceID, _, _, _, key := c.snapshotAuth()
+	relayURL, roomID, deviceID, _, token, _, key := c.snapshotAuth()
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
@@ -538,7 +538,7 @@ func (c *Client) streamFileBytes(ctx context.Context, filePath string, meta prot
 						return
 					}
 				}
-				if err := c.sendChunkWithRetry(streamCtx, relayURL, roomID, deviceID, targetDeviceID, key, meta, idx, chunkPlain); err != nil {
+				if err := c.sendChunkWithRetry(streamCtx, relayURL, token, roomID, deviceID, targetDeviceID, key, meta, idx, chunkPlain); err != nil {
 					setErr(err)
 					return
 				}
@@ -554,7 +554,7 @@ func (c *Client) streamFileBytes(ctx context.Context, filePath string, meta prot
 
 func (c *Client) sendChunkWithRetry(
 	ctx context.Context,
-	relayURL, roomID, deviceID, targetDeviceID string,
+	relayURL, token, roomID, deviceID, targetDeviceID string,
 	key []byte,
 	meta protocol.PlaintextFileOffer,
 	idx int,
@@ -572,13 +572,17 @@ func (c *Client) sendChunkWithRetry(
 		if err != nil {
 			return err
 		}
-		_, err = c.postBinaryChunk(ctx, relayURL, roomID, deviceID, targetDeviceID, msgID, meta.FileID, idx, meta.TotalChunks, ts, iv, ct)
+		_, err = c.postBinaryChunk(ctx, relayURL, token, roomID, deviceID, targetDeviceID, msgID, meta.FileID, idx, meta.TotalChunks, ts, iv, ct)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
 		if attempt < chunkMaxRetries-1 {
 			backoff := time.Duration(400*(attempt+1)) * time.Millisecond
+			var rlErr *RateLimitError
+			if errors.As(err, &rlErr) && rlErr.RetryAfter > 0 {
+				backoff = rlErr.RetryAfter
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

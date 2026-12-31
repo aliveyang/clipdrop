@@ -50,7 +50,10 @@ export async function sendEncryptedEnvelope(
   const res = await fetch("/api/send", {
     method: "POST",
     signal,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(auth.pwaAuthToken ? { "X-PWA-Auth-Token": auth.pwaAuthToken } : {})
+    },
     body: JSON.stringify(body)
   });
 
@@ -94,6 +97,7 @@ export async function sendEncryptedBinaryChunk(
         method: "POST",
         signal,
         headers: {
+          ...(auth.pwaAuthToken ? { "X-PWA-Auth-Token": auth.pwaAuthToken } : {}),
           "Content-Type": "application/octet-stream",
           "X-Envelope-Version": "1",
           "X-Msg-Type": "file-chunk",

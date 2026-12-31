@@ -26,6 +26,7 @@ const (
 	wsOpPing         = 0x9
 	wsOpPong         = 0xA
 	maxWSMessageSize = 16 * 1024 * 1024
+	wsWriteTimeout   = 10 * time.Second
 )
 
 var (
@@ -59,7 +60,7 @@ func DialWS(wsURL string, headers http.Header, timeout time.Duration) (*WSConn, 
 	dialer := &net.Dialer{Timeout: timeout}
 	var conn net.Conn
 	if isTLS {
-		conn, err = tls.DialWithDialer(dialer, "tcp", host, &tls.Config{ServerName: u.Hostname()})
+		conn, err = tls.DialWithDialer(dialer, "tcp", host, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12})
 	} else {
 		conn, err = dialer.Dial("tcp", host)
 	}
@@ -167,6 +168,9 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 }
 
 func (c *WSConn) writeFrameLocked(opcode byte, payload []byte) error {
+	if c.closed && opcode != wsOpClose {
+		return net.ErrClosed
+	}
 	var hdr [14]byte
 	hdr[0] = 0x80 | opcode // FIN=1
 	n := len(payload)
@@ -193,6 +197,7 @@ func (c *WSConn) writeFrameLocked(opcode byte, payload []byte) error {
 	for i := 0; i < n; i++ {
 		frame[idx+i] = payload[i] ^ mask[i&3]
 	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	_, err := c.conn.Write(frame)
 	return err
 }

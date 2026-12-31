@@ -318,12 +318,13 @@ func (c *Client) RevokeRoom(ctx context.Context) error {
 }
 
 func (c *Client) FetchRoomStatus(ctx context.Context) ([]PeerDevice, error) {
-	relayURL, roomID, _, _, _, _, _ := c.snapshotAuth()
+	relayURL, roomID, _, _, token, _, _ := c.snapshotAuth()
 	endpoint := fmt.Sprintf("%s/api/room/status?roomId=%s", relayURL, url.QueryEscape(roomID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("X-PC-Auth-Token", token)
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
 		return nil, err

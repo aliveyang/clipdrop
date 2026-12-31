@@ -163,7 +163,9 @@ const wsSession = new WsSession({
 async function refreshRoomStatus() {
   if (!state.roomId) return;
   try {
-    const res = await fetch(`/api/room/status?roomId=${encodeURIComponent(state.roomId)}`);
+    const res = await fetch(`/api/room/status?roomId=${encodeURIComponent(state.roomId)}`, {
+      headers: state.pwaAuthToken ? { "X-PWA-Auth-Token": state.pwaAuthToken } : {}
+    });
     if (!res.ok) return;
     const data = await res.json();
     const peers = (data.devices || []).filter((d) => d.deviceId !== state.deviceId);
