@@ -1,4 +1,5 @@
 import { OFFER_STATUS } from "./transfer-fsm.js";
+import { extractSafeHttpUrl, sanitizeDisplayFilename } from "./peer-utils.js";
 
 export const $ = (id) => document.getElementById(id);
 
@@ -58,10 +59,11 @@ export function renderIncomingOffers(store, { onAccept, onDismiss }) {
     const info = document.createElement("div");
     info.className = "row-main";
 
+    const safeName = sanitizeDisplayFilename(o.name);
     const title = document.createElement("div");
     title.className = "row-title";
-    title.textContent = o.name;
-    title.title = o.name;
+    title.textContent = safeName;
+    title.title = safeName;
 
     const meta = document.createElement("div");
     meta.className = "row-meta";
@@ -275,6 +277,17 @@ export function renderReceivedTexts(receivedTexts) {
       doCopy();
     });
 
+    const safeUrl = extractSafeHttpUrl(item.text);
+    if (safeUrl) {
+      const openLink = document.createElement("a");
+      openLink.className = "btn ghost sm";
+      openLink.href = safeUrl;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      openLink.textContent = "打开链接";
+      openLink.addEventListener("click", (e) => e.stopPropagation());
+      actions.appendChild(openLink);
+    }
     actions.appendChild(copyBtn);
     li.appendChild(info);
     li.appendChild(actions);

@@ -50,10 +50,23 @@
 - `cd desktop && go vet ./... && go test ./...`
 - Record actual test results below upon completion.
 
+
+## 3. PWA as a First-Class Peer (Symmetric `PWA ↔ PWA` & `PC ↔ PWA`)
+- **Uniform peer model:** Relay `/api/room/status` (authenticated) returns all online sockets with `deviceId`, `name`, `kind` (`"desktop"` or `"pwa"`), and `status`.
+- **Echo exclusion:** `POST /api/send` excludes the sender via `X-Sender-Device-Id` / `senderDeviceId` / `deviceId` so broadcasting or targeting never loops back to the sender.
+- **PWA UI & UX:**
+  - Persistent `deviceId` and `deviceName` in IndexedDB (`pwa/storage.js`), sent on `/ws/pwa` connect (`Sec-WebSocket-Protocol` auth preserved).
+  - Target selector excludes self and labels `[电脑]` vs `[手机]` via `pwa/peer-utils.js`.
+  - Incoming text cards include one-tap **复制** plus a safe **打开链接** button (only for single `http://` / `https://` URLs).
+  - Incoming `file-offer` displays sanitized filenames, soft warning above `50 MiB`, chunk reassembly with full-file SHA-256 verification, and Blob download cleanup.
+  - `visibilitychange` listener reconnects `/ws/pwa` and refreshes peer status when returning to foreground.
+- **Honest platform limitation:** Mobile browsers suspend background tabs and WebSockets; the receiving phone must keep the PWA open/awake during reception.
+
 ## Verification Results
 - `node --check` on modified JS files (`pwa/sw.js`, `pwa/share-target.js`, `pwa/app.js`): **pass**
 - `node scripts/verify-vectors.mjs`: **30/30 passed**
 - `node scripts/test-pwa-fsm.mjs`: **6/6 passed**
 - `node --test scripts/test-share-target.mjs`: **3/3 passed**
-- `node --test relay/worker/test/room-do.test.mjs`: **5/5 passed**
+- `node --test scripts/test-pwa-peer.mjs`: **5/5 passed**
+- `node --test relay/worker/test/room-do.test.mjs`: **6/6 passed**
 - `cd desktop && go vet ./... && go test ./...`: **pass** (including `TestLANAuthRejectsMissingOrWrongToken`, `TestLANDirectTextAndBinaryChunkDelivery`, `TestLANUnreachableFallsBackToRelay`)

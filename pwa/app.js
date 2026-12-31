@@ -11,6 +11,7 @@ import {
 } from "./crypto.js";
 import { createReceiveSink, supportsOpfsStreaming } from "./file-sink.js";
 import { consumePendingShare, formatSharedText } from "./share-target.js";
+import { filterPeersExcludingSelf, formatPeerLabel } from "./peer-utils.js";
 import { sha256BlobStream } from "./sha256.js";
 import {
   clearPairing,
@@ -169,7 +170,7 @@ async function refreshRoomStatus() {
     });
     if (!res.ok) return;
     const data = await res.json();
-    const peers = (data.devices || []).filter((d) => d.deviceId !== state.deviceId);
+    const peers = filterPeersExcludingSelf(data.devices || [], state.deviceId);
     state.peerNames = peers.map((d) => d.name);
 
     const peersSig = peers.map((p) => `${p.deviceId}:${p.name}:${p.status}`).join("|");
@@ -181,7 +182,7 @@ async function refreshRoomStatus() {
       for (const p of peers) {
         const opt = document.createElement("option");
         opt.value = p.deviceId;
-        opt.textContent = p.status === "locked" ? `${p.name} (锁屏)` : p.name;
+        opt.textContent = formatPeerLabel(p);
         sel.appendChild(opt);
       }
       sel.value = peers.some((p) => p.deviceId === prev) ? prev : "";
@@ -682,6 +683,15 @@ async function initPairing() {
   }
   $("textInput").focus();
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.cryptoKey && state.pwaAuthToken) {
+    if (!wsSession.isOpen()) {
+      wsSession.connect(getAuth());
+    }
+    refreshRoomStatus();
+  }
+});
 
 async function encryptOfflineItem(id, text, createdTs) {
   const encRes = await encryptJson(

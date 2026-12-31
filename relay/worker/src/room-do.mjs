@@ -324,7 +324,7 @@ export class RoomDO {
         return errorResponse("INVALID_ENVELOPE", 400, parsed.error);
       }
       isChunk = true;
-      senderDeviceId = parsed.meta.deviceId || "";
+      senderDeviceId = request.headers.get("X-Sender-Device-Id") || parsed.meta.deviceId || "";
       targetDeviceId = parsed.meta.targetDeviceId || "";
       const rl = this._consumeToken("chunk");
       if (!rl.ok) {
@@ -364,7 +364,7 @@ export class RoomDO {
       }
 
       isChunk = env.type === "file-chunk";
-      senderDeviceId = env.deviceId || "";
+      senderDeviceId = request.headers.get("X-Sender-Device-Id") || env.senderDeviceId || env.deviceId || "";
       targetDeviceId = env.targetDeviceId || "";
       const rl = this._consumeToken(isChunk ? "chunk" : "text");
       if (!rl.ok) {

@@ -562,3 +562,144 @@ test("RoomDO rejects duplicate in-flight msgId and preserves pendingAcks invaria
     `expected throttled lastActiveTs writes <= 2, got ${ctx.storage.putCounts.get("lastActiveTs")}`
   );
 });
+
+test("RoomDO treats PWA as a first-class peer (PWA-A <-> PWA-B text, file-offer/accept, binary chunk, echo exclusion)", async () => {
+  const roomId = "PwaPeerRoom1234567890a";
+  const pcToken = "pc_peer_token_0123456789abcdef0123456789";
+  const pwaToken = "pwa_peer_token_9876543210fedcba987654321";
+  const { ctx, room } = makeRoomDO();
+
+  await room.fetch(
+    new Request("https://relay.test/api/room/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": pcToken },
+      body: JSON.stringify({ roomId, deviceId: "dev-pc-0001", name: "PC", pwaAuthToken: pwaToken })
+    })
+  );
+
+  const wsPc = new MockSocket();
+  const wsPwaA = new MockSocket();
+  const wsPwaB = new MockSocket();
+  ctx.acceptWebSocket(wsPc);
+  ctx.acceptWebSocket(wsPwaA);
+  ctx.acceptWebSocket(wsPwaB);
+  wsPc.serializeAttachment({ roomId, deviceId: "dev-pc-0001", name: "PC", kind: "desktop", status: "online" });
+  wsPwaA.serializeAttachment({ roomId, deviceId: "pwa-phone-A", name: "Phone A", kind: "pwa", status: "online" });
+  wsPwaB.serializeAttachment({ roomId, deviceId: "pwa-phone-B", name: "Phone B", kind: "pwa", status: "online" });
+
+  // (c) /api/room/status lists both PC and PWA peers
+  const statusRes = await room.fetch(
+    new Request(`https://relay.test/api/room/status?roomId=${roomId}`, {
+      headers: { "X-PWA-Auth-Token": pwaToken }
+    })
+  );
+  assert.equal(statusRes.status, 200);
+  const statusJson = await statusRes.json();
+  assert.equal(statusJson.onlineCount, 3);
+  assert.deepEqual(
+    statusJson.devices.map((d) => d.kind).sort(),
+    ["desktop", "pwa", "pwa"]
+  );
+
+  // (a) PWA-A -> PWA-B targeted text routing + sender echo exclusion
+  const txtP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-PWA-Auth-Token": pwaToken,
+        "X-Sender-Device-Id": "pwa-phone-A"
+      },
+      body: JSON.stringify({
+        v: 1,
+        type: "text",
+        roomId,
+        msgId: "pwa-txt-0001",
+        targetDeviceId: "pwa-phone-B",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsPwaA.sent.length, 0, "sender PWA-A must not receive echo");
+  assert.equal(wsPc.sent.length, 0, "untargeted PC must not receive targeted send");
+  assert.equal(wsPwaB.sent.length, 1, "target PWA-B must receive text");
+  await room.webSocketMessage(wsPwaB, JSON.stringify({ v: 1, type: "ack", msgId: "pwa-txt-0001", status: "ok" }));
+  assert.equal((await (await txtP).json()).delivered, 1);
+
+  // (b) PWA-A -> PWA-B file-offer, file-accept, and binary file-chunk forwarding
+  const offerP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PWA-Auth-Token": pwaToken },
+      body: JSON.stringify({
+        v: 1,
+        type: "file-offer",
+        roomId,
+        msgId: "pwa-offer-01",
+        fileId: "pwa-file-001",
+        deviceId: "pwa-phone-A",
+        targetDeviceId: "pwa-phone-B",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsPwaB.sent.length, 2);
+  await room.webSocketMessage(wsPwaB, JSON.stringify({ v: 1, type: "ack", msgId: "pwa-offer-01", status: "ok" }));
+  assert.equal((await (await offerP).json()).delivered, 1);
+
+  const acceptP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PWA-Auth-Token": pwaToken },
+      body: JSON.stringify({
+        v: 1,
+        type: "file-accept",
+        roomId,
+        msgId: "pwa-accept-1",
+        fileId: "pwa-file-001",
+        deviceId: "pwa-phone-B",
+        targetDeviceId: "pwa-phone-A",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsPwaA.sent.length, 1);
+  await room.webSocketMessage(wsPwaA, JSON.stringify({ v: 1, type: "ack", msgId: "pwa-accept-1", status: "ok" }));
+  assert.equal((await (await acceptP).json()).delivered, 1);
+
+  const chunkP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-PWA-Auth-Token": pwaToken,
+        "X-Envelope-Version": "1",
+        "X-Msg-Type": "file-chunk",
+        "X-Room-Id": roomId,
+        "X-Msg-Id": "pwa-chunk-01",
+        "X-File-Id": "pwa-file-001",
+        "X-Chunk-Index": "0",
+        "X-Total-Chunks": "1",
+        "X-Ts": String(Date.now()),
+        "X-IV": "AAAAAAAAAAAAAAAA",
+        "X-Sender-Device-Id": "pwa-phone-A",
+        "X-Target-Device-Id": "pwa-phone-B"
+      },
+      body: new Uint8Array(32).fill(9)
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsPwaB.sent.length, 3);
+  assert.ok(wsPwaB.sent[2] instanceof Uint8Array);
+  await room.webSocketMessage(wsPwaB, JSON.stringify({ v: 1, type: "ack", msgId: "pwa-chunk-01", status: "ok" }));
+  assert.equal((await (await chunkP).json()).delivered, 1);
+});

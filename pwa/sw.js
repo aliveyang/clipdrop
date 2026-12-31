@@ -1,4 +1,4 @@
-const CACHE_NAME = "clipdrop-static-v9";
+const CACHE_NAME = "clipdrop-static-v10";
 const SHARE_DB_NAME = "clipdrop-share-v1";
 const SHARE_STORE_NAME = "pending";
 const SHARE_KEY = "latest";
@@ -12,6 +12,7 @@ const STATIC_ASSETS = [
   "/crypto.js",
   "/sha256.js",
   "/file-sink.js",
+  "/peer-utils.js",
   "/share-target.js",
   "/storage.js",
   "/transfer-fsm.js",

@@ -21,7 +21,7 @@ export function corsHeaders(request, env = {}) {
   const headers = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Content-Type, X-PC-Auth-Token, X-PWA-Auth-Token, X-Invite-Secret, X-Turnstile-Token, X-Envelope-Version, X-Msg-Type, X-Room-Id, X-Msg-Id, X-File-Id, X-Chunk-Index, X-Total-Chunks, X-Ts, X-IV, X-Device-Id, X-Target-Device-Id",
+      "Content-Type, X-PC-Auth-Token, X-PWA-Auth-Token, X-Invite-Secret, X-Turnstile-Token, X-Envelope-Version, X-Msg-Type, X-Room-Id, X-Msg-Id, X-File-Id, X-Chunk-Index, X-Total-Chunks, X-Ts, X-IV, X-Device-Id, X-Sender-Device-Id, X-Target-Device-Id",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
