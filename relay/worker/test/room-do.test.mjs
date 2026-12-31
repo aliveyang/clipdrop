@@ -214,10 +214,89 @@ test("RoomDO registers room, rejects wrong token with 403, forwards text + binar
   assert.equal(afterRevoke.status, 404);
 });
 
-test("Worker router serves /api/health with no-referrer header", async () => {
-  const res = await worker.fetch(new Request("https://relay.test/api/health"), {});
+test("Worker router serves /api/health with no-referrer header and enforces CORS allowlist", async () => {
+  const res = await worker.fetch(
+    new Request("https://relay.test/api/health", { headers: { Origin: "https://evil.example" } }),
+    {}
+  );
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("Referrer-Policy"), "no-referrer");
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), null);
   const json = await res.json();
   assert.equal(json.ok, true);
+
+  const sameOriginRes = await worker.fetch(
+    new Request("https://relay.test/api/health", { headers: { Origin: "https://relay.test" } }),
+    {}
+  );
+  assert.equal(sameOriginRes.headers.get("Access-Control-Allow-Origin"), "https://relay.test");
+});
+
+test("RoomDO excludes senderDeviceId to prevent loopback and supports targetDeviceId", async () => {
+  const roomId = "AbCdEfGhIjKlMnOpQrStUv";
+  const token = "pc_secret_token_0123456789abcdef0123456789a";
+  const { ctx, room } = makeRoomDO();
+
+  await room.fetch(
+    new Request("https://relay.test/api/room/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
+      body: JSON.stringify({ roomId, deviceId: "dev-win-0001", name: "Windows" })
+    })
+  );
+
+  const wsWin = new MockSocket();
+  ctx.acceptWebSocket(wsWin);
+  wsWin.serializeAttachment({ roomId, deviceId: "dev-win-0001", name: "Windows", status: "online" });
+
+  const wsLinux = new MockSocket();
+  ctx.acceptWebSocket(wsLinux);
+  wsLinux.serializeAttachment({ roomId, deviceId: "dev-linux-01", name: "Ubuntu", status: "online" });
+
+  // PC Windows sends text with deviceId=dev-win-0001 -> only Ubuntu receives it
+  const p = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        v: 1,
+        type: "text",
+        roomId,
+        msgId: "msg-pc-to-pc-1",
+        deviceId: "dev-win-0001",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsWin.sent.length, 0, "sender desktop must not receive loopback");
+  assert.equal(wsLinux.sent.length, 1, "peer desktop must receive forwarded frame");
+  await room.webSocketMessage(wsLinux, JSON.stringify({ v: 1, type: "ack", msgId: "msg-pc-to-pc-1", status: "ok" }));
+  const res = await p;
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.equal(out.delivered, 1);
+  assert.equal(out.totalTargets, 1);
+
+  // Targeted send to offline deviceId returns 409
+  const miss = await room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        v: 1,
+        type: "text",
+        roomId,
+        msgId: "msg-pc-to-pc-2",
+        deviceId: "dev-win-0001",
+        targetDeviceId: "dev-nonexist",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  assert.equal(miss.status, 409);
 });

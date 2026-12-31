@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Linux binary inside WSL2 / Docker / Linux CI (NOT pure cross-compile from PowerShell).
-# For GUI systray builds with fyne.io/systray, install:
-#   sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev pkg-config
-# Note: GNOME Wayland requires the "AppIndicator and KStatusNotifierItem Support" extension
-# (enabled by default on Ubuntu 22.04/24.04).
+# Pure Go zero-CGO Linux build (uses pure Go DBus StatusNotifierItem tray + embedded WebUI).
+# No libgtk-3-dev or libayatana-appindicator3-dev required; can be cross-compiled from any OS.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
 mkdir -p "$DIST_DIR"
 
+LDFLAGS="-s -w"
+if [[ -n "${RELAY_URL:-}" ]]; then
+  LDFLAGS="$LDFLAGS -X clipdrop/desktop/internal/config.BuildDefaultRelayURL=$RELAY_URL"
+fi
+
 cd "$REPO_ROOT/desktop"
-GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/clipdrop-linux-amd64" ./cmd/clipdrop
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o "$DIST_DIR/clipdrop-linux-amd64" ./cmd/clipdrop
 ls -lh "$DIST_DIR/clipdrop-linux-amd64"

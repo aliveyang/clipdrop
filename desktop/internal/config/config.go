@@ -10,6 +10,10 @@ import (
 	"strings"
 )
 
+// BuildDefaultRelayURL can be overridden at build time via:
+// -ldflags "-X clipdrop/desktop/internal/config.BuildDefaultRelayURL=https://your-worker.workers.dev"
+var BuildDefaultRelayURL = "http://127.0.0.1:8787"
+
 type Config struct {
 	Version   int       `json:"version"`
 	Device    Device    `json:"device"`
@@ -41,6 +45,8 @@ type Transport struct {
 
 type Receive struct {
 	TextAction      string `json:"textAction"`
+	FileAction      string `json:"fileAction"`
+	NotifyOnReceive bool   `json:"notifyOnReceive"`
 	HistoryMaxItems int    `json:"historyMaxItems"`
 	DownloadDir     string `json:"downloadDir"`
 }
@@ -93,7 +99,7 @@ func NewDefault(deviceName, relayURL, saveDir string) (*Config, error) {
 		}
 	}
 	if relayURL == "" {
-		relayURL = "http://127.0.0.1:8787"
+		relayURL = BuildDefaultRelayURL
 	}
 	if saveDir == "" {
 		saveDir = DefaultSaveDir()
@@ -125,6 +131,8 @@ func NewDefault(deviceName, relayURL, saveDir string) (*Config, error) {
 		},
 		Receive: Receive{
 			TextAction:      "clipboard_only",
+			FileAction:      "clipboard_file",
+			NotifyOnReceive: true,
 			HistoryMaxItems: 20,
 			DownloadDir:     saveDir,
 		},
@@ -147,6 +155,9 @@ func LoadOrCreate(cfgPath, deviceName, relayURL, saveDir string) (*Config, bool,
 		var cfg Config
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return nil, false, fmt.Errorf("parse config %s: %w", cfgPath, err)
+		}
+		if cfg.Receive.FileAction == "" {
+			cfg.Receive.FileAction = "clipboard_file"
 		}
 		if relayURL != "" {
 			cfg.Transport.CustomRelayURL = strings.TrimRight(relayURL, "/")
@@ -203,4 +214,83 @@ func (c *Config) KeyBytes() ([]byte, error) {
 // PairingURL returns the URL containing #<K>. Callers must never log this value.
 func (c *Config) PairingURL() string {
 	return fmt.Sprintf("%s/r/%s#%s", c.ActiveRelayURL(), c.Pairing.RoomID, c.Pairing.Key)
+}
+
+type DesktopInvite struct {
+	Version     int    `json:"v"`
+	RoomID      string `json:"roomId"`
+	Key         string `json:"key"`
+	PCAuthToken string `json:"pcAuthToken"`
+	RelayURL    string `json:"relayUrl"`
+}
+
+const desktopInvitePrefix = "clipdrop-pc://"
+
+// DesktopInviteCode encodes room credentials for pairing a second desktop (Windows <-> Linux).
+// Unlike PairingURL (for phones), this includes pcAuthToken and must never be shared publicly.
+func (c *Config) DesktopInviteCode() (string, error) {
+	inv := DesktopInvite{
+		Version:     1,
+		RoomID:      c.Pairing.RoomID,
+		Key:         c.Pairing.Key,
+		PCAuthToken: c.Pairing.PCAuthToken,
+		RelayURL:    c.ActiveRelayURL(),
+	}
+	raw, err := json.Marshal(inv)
+	if err != nil {
+		return "", err
+	}
+	return desktopInvitePrefix + base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// ApplyDesktopInviteCode updates the config to join an existing desktop room.
+func (c *Config) ApplyDesktopInviteCode(code string) error {
+	trimmed := strings.TrimSpace(code)
+	if !strings.HasPrefix(trimmed, desktopInvitePrefix) {
+		return fmt.Errorf("邀请码格式无效，需以 %s 开头", desktopInvitePrefix)
+	}
+	payload := strings.TrimPrefix(trimmed, desktopInvitePrefix)
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return fmt.Errorf("邀请码解码失败: %w", err)
+	}
+	var inv DesktopInvite
+	if err := json.Unmarshal(raw, &inv); err != nil {
+		return fmt.Errorf("邀请码内容无效: %w", err)
+	}
+	if len(inv.RoomID) < 16 || len(inv.PCAuthToken) < 16 {
+		return fmt.Errorf("邀请码缺少必要凭据")
+	}
+	keyBytes, err := base64.RawURLEncoding.DecodeString(inv.Key)
+	if err != nil || len(keyBytes) != 32 {
+		return fmt.Errorf("邀请码密钥长度无效")
+	}
+	c.Pairing.RoomID = inv.RoomID
+	c.Pairing.Key = inv.Key
+	c.Pairing.PCAuthToken = inv.PCAuthToken
+	if strings.HasPrefix(inv.RelayURL, "http://") || strings.HasPrefix(inv.RelayURL, "https://") {
+		c.Transport.CustomRelayURL = strings.TrimRight(inv.RelayURL, "/")
+		c.Transport.RelayMode = "custom"
+	}
+	return nil
+}
+
+// RotateRoom generates fresh roomId, key, and pcAuthToken for this desktop.
+func (c *Config) RotateRoom() error {
+	roomID, err := randomB64URL(16)
+	if err != nil {
+		return err
+	}
+	key, err := randomB64URL(32)
+	if err != nil {
+		return err
+	}
+	authToken, err := randomB64URL(32)
+	if err != nil {
+		return err
+	}
+	c.Pairing.RoomID = roomID
+	c.Pairing.Key = key
+	c.Pairing.PCAuthToken = authToken
+	return nil
 }

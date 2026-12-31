@@ -229,6 +229,8 @@ export class RoomDO {
     let msgId;
     let frameToSend;
     let isChunk = false;
+    let senderDeviceId = "";
+    let targetDeviceId = "";
 
     if (contentType.includes("application/octet-stream")) {
       const parsed = parseBinaryChunkHeaders(request.headers);
@@ -236,6 +238,8 @@ export class RoomDO {
         return errorResponse("INVALID_ENVELOPE", 400, parsed.error);
       }
       isChunk = true;
+      senderDeviceId = parsed.meta.deviceId || "";
+      targetDeviceId = parsed.meta.targetDeviceId || "";
       const rl = this._consumeToken("chunk");
       if (!rl.ok) {
         return errorResponse("RATE_LIMITED", 429, "Chunk rate limit exceeded", {
@@ -247,8 +251,7 @@ export class RoomDO {
       if (rawBuf.byteLength < 16 || rawBuf.byteLength > maxChunkBytes) {
         return errorResponse("PAYLOAD_TOO_LARGE", 413, `Chunk size must be 16..${maxChunkBytes} bytes`);
       }
-      // Forward binary chunk as JSON envelope metadata + base64url ciphertext over WS (or binary framing)
-      // Encode cleanly for WS Hibernation reliability across both browser and Go clients.
+      // Forward binary chunk as JSON envelope metadata + raw ciphertext over WS
       const metaBytes = new TextEncoder().encode(JSON.stringify(parsed.meta));
       const frame = new Uint8Array(4 + metaBytes.byteLength + rawBuf.byteLength);
       new DataView(frame.buffer).setUint32(0, metaBytes.byteLength, false);
@@ -270,8 +273,13 @@ export class RoomDO {
       }
       const err = validateJsonEnvelope(env);
       if (err) return errorResponse("INVALID_ENVELOPE", 400, err);
+      if (!["text", "file-meta", "file-chunk"].includes(env.type)) {
+        return errorResponse("INVALID_ENVELOPE", 400, "Only data envelopes are allowed on /api/send");
+      }
 
       isChunk = env.type === "file-chunk";
+      senderDeviceId = env.deviceId || "";
+      targetDeviceId = env.targetDeviceId || "";
       const rl = this._consumeToken(isChunk ? "chunk" : "text");
       if (!rl.ok) {
         return errorResponse("RATE_LIMITED", 429, "Rate limit exceeded", {
@@ -286,6 +294,13 @@ export class RoomDO {
     for (const ws of sockets) {
       const meta = ws.deserializeAttachment() || {};
       const deviceId = meta.deviceId || "unknown";
+      // Prevent loopback when a desktop client sends to other devices in the same room
+      if (senderDeviceId && deviceId === senderDeviceId) {
+        continue;
+      }
+      if (targetDeviceId && deviceId !== targetDeviceId) {
+        continue;
+      }
       try {
         ws.send(frameToSend);
         targets.push(deviceId);
@@ -295,7 +310,7 @@ export class RoomDO {
     }
 
     if (targets.length === 0) {
-      return errorResponse("DEVICE_OFFLINE", 409, "No reachable desktop clients");
+      return errorResponse("DEVICE_OFFLINE", 409, "No reachable target desktop clients");
     }
 
     await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
@@ -308,16 +323,20 @@ export class RoomDO {
     return new Promise((resolve) => {
       const pending = new Set(targetDeviceIds);
       const results = [];
+      const entry = { resolve: null, pending, results, timer: null };
       const finish = () => {
-        clearTimeout(timer);
-        this.pendingAcks.delete(msgId);
+        clearTimeout(entry.timer);
+        if (this.pendingAcks.get(msgId) === entry) {
+          this.pendingAcks.delete(msgId);
+        }
         for (const id of pending) {
           results.push({ deviceId: id, status: "timeout", code: "ACK_TIMEOUT" });
         }
         resolve(results);
       };
-      const timer = setTimeout(finish, timeoutMs);
-      this.pendingAcks.set(msgId, { resolve: finish, pending, results, timer });
+      entry.resolve = finish;
+      entry.timer = setTimeout(finish, timeoutMs);
+      this.pendingAcks.set(msgId, entry);
     });
   }
 

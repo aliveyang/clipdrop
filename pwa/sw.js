@@ -1,5 +1,5 @@
-const CACHE_NAME = "clipdrop-static-v1";
-const STATIC_ASSETS = ["/styles.css", "/app.js", "/crypto.js", "/storage.js", "/manifest.json", "/icons/icon.svg"];
+const CACHE_NAME = "clipdrop-static-v2";
+const STATIC_ASSETS = ["/", "/index.html", "/styles.css", "/app.js", "/crypto.js", "/storage.js", "/manifest.json", "/icons/icon.svg"];
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
@@ -23,7 +23,9 @@ self.addEventListener("fetch", (event) => {
   }
   // Network-first for HTML navigation so pairing updates propagate immediately
   if (event.request.mode === "navigate" || url.pathname.startsWith("/r/")) {
-    event.respondWith(fetch(event.request).catch(() => caches.match(event.request)));
+    event.respondWith(
+      fetch(event.request).catch(() => caches.match(event.request).then((r) => r || caches.match("/index.html")))
+    );
     return;
   }
   event.respondWith(

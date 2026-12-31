@@ -3,9 +3,12 @@
 package clipboard
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -14,15 +17,16 @@ import (
 )
 
 const (
-	cfUnicodeText          = 13
-	gmemMoveable           = 0x0002
-	wmWTSSessionChange     = 0x02B1
-	wtsSessionLock         = 0x7
-	wtsSessionUnlock       = 0x8
-	notifyForThisSession   = 0
-	wmDestroy              = 0x0002
-	pmRemove               = 0x0001
-	hwndMessage            = ^uintptr(2) // HWND_MESSAGE = (HWND)-3
+	cfUnicodeText        = 13
+	cfHDrop              = 15
+	gmemMoveable         = 0x0002
+	wmWTSSessionChange   = 0x02B1
+	wtsSessionLock       = 0x7
+	wtsSessionUnlock     = 0x8
+	notifyForThisSession = 0
+	wmDestroy            = 0x0002
+	pmRemove             = 0x0001
+	hwndMessage          = ^uintptr(2) // HWND_MESSAGE = (HWND)-3
 )
 
 var (
@@ -34,6 +38,7 @@ var (
 	procCloseClipboard      = user32.NewProc("CloseClipboard")
 	procEmptyClipboard      = user32.NewProc("EmptyClipboard")
 	procSetClipboardData    = user32.NewProc("SetClipboardData")
+	procGetClipboardData    = user32.NewProc("GetClipboardData")
 	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
 	procDestroyWindow       = user32.NewProc("DestroyWindow")
 	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
@@ -45,13 +50,37 @@ var (
 	procGlobalLock          = kernel32.NewProc("GlobalLock")
 	procGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
 	procGlobalFree          = kernel32.NewProc("GlobalFree")
+	procGlobalSize          = kernel32.NewProc("GlobalSize")
 	procWTSRegisterSession  = wtsapi32.NewProc("WTSRegisterSessionNotification")
 	procWTSUnRegisterSess   = wtsapi32.NewProc("WTSUnRegisterSessionNotification")
 )
 
-type writeReq struct {
+type clipOpKind int
+
+const (
+	opWriteText clipOpKind = iota
+	opReadText
+	opWriteFiles
+)
+
+type clipReq struct {
+	kind  clipOpKind
+	text  string
+	paths []string
+	res   chan clipResp
+}
+
+type clipResp struct {
 	text string
-	err  chan error
+	err  error
+}
+
+type dropFiles struct {
+	pFiles uint32
+	ptX    int32
+	ptY    int32
+	fNC    uint32
+	fWide  uint32
 }
 
 type wndClassExW struct {
@@ -78,33 +107,65 @@ type msgW struct {
 	Pt      struct{ X, Y int32 }
 }
 
-var globalLocked atomic.Bool
+var (
+	globalLocked   atomic.Bool
+	globalLockMu   sync.RWMutex
+	globalLockFunc func(bool)
+)
 
 type winWriter struct {
-	reqCh  chan writeReq
+	reqCh  chan clipReq
 	stopCh chan struct{}
 }
 
-// NewPlatformWriter starts a dedicated OS-locked thread for Win32 clipboard writes
+// NewPlatformWriter starts a dedicated OS-locked thread for Win32 clipboard operations
 // and WTSRegisterSessionNotification (WM_WTSSESSION_CHANGE) lock/unlock tracking.
-// NOTE: Phase 2 will also register custom format "PNG" alongside CF_DIB for bitmap images.
 func NewPlatformWriter() Writer {
 	w := &winWriter{
-		reqCh:  make(chan writeReq, 16),
+		reqCh:  make(chan clipReq, 16),
 		stopCh: make(chan struct{}),
 	}
 	go w.loop()
 	return w
 }
 
+func (w *winWriter) doReq(req clipReq) (clipResp, error) {
+	select {
+	case <-w.stopCh:
+		return clipResp{}, errors.New("clipboard writer closed")
+	case w.reqCh <- req:
+	}
+	select {
+	case <-w.stopCh:
+		return clipResp{}, errors.New("clipboard writer closed")
+	case resp := <-req.res:
+		return resp, resp.err
+	}
+}
+
 func (w *winWriter) WriteText(text string) error {
-	ch := make(chan error, 1)
-	w.reqCh <- writeReq{text: text, err: ch}
-	return <-ch
+	_, err := w.doReq(clipReq{kind: opWriteText, text: text, res: make(chan clipResp, 1)})
+	return err
+}
+
+func (w *winWriter) ReadText() (string, error) {
+	resp, err := w.doReq(clipReq{kind: opReadText, res: make(chan clipResp, 1)})
+	return resp.text, err
+}
+
+func (w *winWriter) WriteFiles(paths []string) error {
+	_, err := w.doReq(clipReq{kind: opWriteFiles, paths: paths, res: make(chan clipResp, 1)})
+	return err
 }
 
 func (w *winWriter) IsLocked() bool {
 	return globalLocked.Load()
+}
+
+func (w *winWriter) SetLockCallback(fn func(locked bool)) {
+	globalLockMu.Lock()
+	globalLockFunc = fn
+	globalLockMu.Unlock()
 }
 
 func (w *winWriter) Close() {
@@ -127,8 +188,10 @@ func (w *winWriter) loop() {
 			switch wParam {
 			case wtsSessionLock:
 				globalLocked.Store(true)
+				notifyLockChange(true)
 			case wtsSessionUnlock:
 				globalLocked.Store(false)
+				notifyLockChange(false)
 			}
 		}
 		if msg == wmDestroy {
@@ -166,7 +229,15 @@ func (w *winWriter) loop() {
 		case <-w.stopCh:
 			return
 		case req := <-w.reqCh:
-			req.err <- writeUnicodeTextWithRetry(req.text)
+			switch req.kind {
+			case opWriteText:
+				req.res <- clipResp{err: writeUnicodeTextWithRetry(req.text)}
+			case opReadText:
+				txt, err := readUnicodeTextWithRetry()
+				req.res <- clipResp{text: txt, err: err}
+			case opWriteFiles:
+				req.res <- clipResp{err: writeHDropWithRetry(req.paths)}
+			}
 		case <-ticker.C:
 			if hwnd != 0 {
 				var m msgW
@@ -220,6 +291,118 @@ func writeUnicodeTextWithRetry(text string) error {
 			procGlobalFree.Call(hMem)
 			procCloseClipboard.Call()
 			return fmt.Errorf("SetClipboardData failed: %w", setErr)
+		}
+		procCloseClipboard.Call()
+		return nil
+	}
+	return fmt.Errorf("OpenClipboard contention after retries: %w", lastErr)
+}
+
+func notifyLockChange(locked bool) {
+	globalLockMu.RLock()
+	fn := globalLockFunc
+	globalLockMu.RUnlock()
+	if fn != nil {
+		go fn(locked)
+	}
+}
+
+func readUnicodeTextWithRetry() (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		r, _, err := procOpenClipboard.Call(0)
+		if r == 0 {
+			lastErr = err
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		hMem, _, getErr := procGetClipboardData.Call(cfUnicodeText)
+		if hMem == 0 {
+			procCloseClipboard.Call()
+			return "", fmt.Errorf("剪贴板中没有文本内容: %w", getErr)
+		}
+		ptr, _, lockErr := procGlobalLock.Call(hMem)
+		if ptr == 0 {
+			procCloseClipboard.Call()
+			return "", fmt.Errorf("GlobalLock failed: %w", lockErr)
+		}
+		var u16 []uint16
+		const maxChars = 2 * 1024 * 1024
+		limit := maxChars
+		if sz, _, _ := procGlobalSize.Call(hMem); sz > 0 && int(sz/2) < limit {
+			limit = int(sz / 2)
+		}
+		raw := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), limit)
+		u16 = raw
+		for i := 0; i < limit; i++ {
+			if raw[i] == 0 {
+				u16 = raw[:i]
+				break
+			}
+		}
+		text := string(utf16.Decode(u16))
+		procGlobalUnlock.Call(hMem)
+		procCloseClipboard.Call()
+		return text, nil
+	}
+	return "", fmt.Errorf("OpenClipboard contention after retries: %w", lastErr)
+}
+
+// writeHDropWithRetry places files on the Windows clipboard via CF_HDROP (DROPFILES)
+// so users can press Ctrl+V directly into Explorer, WeChat, Feishu, or browser upload dialogs.
+func writeHDropWithRetry(paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	var u16 []uint16
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
+		}
+		u16 = append(u16, utf16.Encode([]rune(abs))...)
+		u16 = append(u16, 0)
+	}
+	u16 = append(u16, 0) // double null terminator
+
+	headerSize := unsafe.Sizeof(dropFiles{})
+	totalBytes := headerSize + uintptr(len(u16)*2)
+
+	var lastErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		r, _, err := procOpenClipboard.Call(0)
+		if r == 0 {
+			lastErr = err
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		procEmptyClipboard.Call()
+		hMem, _, allocErr := procGlobalAlloc.Call(gmemMoveable, totalBytes)
+		if hMem == 0 {
+			procCloseClipboard.Call()
+			return fmt.Errorf("GlobalAlloc failed: %w", allocErr)
+		}
+		ptr, _, lockErr := procGlobalLock.Call(hMem)
+		if ptr == 0 {
+			procGlobalFree.Call(hMem)
+			procCloseClipboard.Call()
+			return fmt.Errorf("GlobalLock failed: %w", lockErr)
+		}
+		basePtr := unsafe.Pointer(ptr)
+		df := (*dropFiles)(basePtr)
+		*df = dropFiles{
+			pFiles: uint32(headerSize),
+			fWide:  1,
+		}
+		dst := unsafe.Slice((*uint16)(unsafe.Add(basePtr, headerSize)), len(u16))
+		copy(dst, u16)
+		procGlobalUnlock.Call(hMem)
+
+		setRet, _, setErr := procSetClipboardData.Call(cfHDrop, hMem)
+		if setRet == 0 {
+			procGlobalFree.Call(hMem)
+			procCloseClipboard.Call()
+			return fmt.Errorf("SetClipboardData(CF_HDROP) failed: %w", setErr)
 		}
 		procCloseClipboard.Call()
 		return nil

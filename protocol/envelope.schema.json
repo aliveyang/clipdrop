@@ -53,6 +53,7 @@
         "msgId": { "$ref": "#/$defs/idMsg" },
         "ts": { "$ref": "#/$defs/unixMs" },
         "deviceId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "targetDeviceId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
         "iv": { "$ref": "#/$defs/b64urlIv12" },
         "ciphertext": {
           "type": "string",
@@ -106,7 +107,9 @@
         "X-Chunk-Index": { "type": "string", "pattern": "^[0-9]+$" },
         "X-Total-Chunks": { "type": "string", "pattern": "^[1-9][0-9]*$" },
         "X-Ts": { "type": "string", "pattern": "^[0-9]+$" },
-        "X-IV": { "$ref": "#/$defs/b64urlIv12" }
+        "X-IV": { "$ref": "#/$defs/b64urlIv12" },
+        "X-Device-Id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "X-Target-Device-Id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" }
       },
       "additionalProperties": true
     },
@@ -118,6 +121,7 @@
       "properties": {
         "roomId": { "$ref": "#/$defs/idRoom" },
         "deviceId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "targetDeviceId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 64 }
       },
       "additionalProperties": false

@@ -24,6 +24,8 @@ const (
 	FallbackFilename  = "file"
 )
 
+func IsValidFileID(id string) bool { return reFileID.MatchString(id) }
+
 var (
 	ErrInvalidEnvelope = errors.New("INVALID_ENVELOPE")
 	ErrDecryptFailed   = errors.New("DECRYPT_FAILED")
@@ -44,7 +46,8 @@ type Envelope struct {
 	RoomID      string `json:"roomId"`
 	MsgID       string `json:"msgId"`
 	Ts          int64  `json:"ts"`
-	DeviceID    string `json:"deviceId,omitempty"`
+	DeviceID       string `json:"deviceId,omitempty"`
+	TargetDeviceID string `json:"targetDeviceId,omitempty"`
 	IV          string `json:"iv,omitempty"`
 	Ciphertext  string `json:"ciphertext,omitempty"`
 	ChunkIndex  int    `json:"chunkIndex,omitempty"`

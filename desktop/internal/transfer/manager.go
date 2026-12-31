@@ -20,6 +20,12 @@ var (
 	ErrUnknownTransfer = errors.New("unknown fileId transfer")
 	ErrHashMismatch    = errors.New("sha256 mismatch after assembly")
 	ErrSizeMismatch    = errors.New("file size mismatch")
+	ErrLimitExceeded   = errors.New("transfer exceeds safety limits")
+)
+
+const (
+	maxTotalChunks = 10000
+	maxChunkSize   = 4 * 1024 * 1024 // 4 MiB hard cap per chunk
 )
 
 type activeTransfer struct {
@@ -63,7 +69,17 @@ func NewManager(saveDir string, ttlHours, maxMB int) (*Manager, error) {
 }
 
 func (m *Manager) RegisterMeta(meta protocol.PlaintextFileMeta) error {
-	if meta.FileID == "" || meta.TotalChunks < 1 || meta.ChunkSize < 1 || meta.Size < 0 {
+	if !protocol.IsValidFileID(meta.FileID) || meta.TotalChunks < 1 || meta.ChunkSize < 1 || meta.Size < 0 {
+		return protocol.ErrInvalidEnvelope
+	}
+	if meta.TotalChunks > maxTotalChunks || meta.ChunkSize > maxChunkSize || meta.Size > m.maxBytes {
+		return ErrLimitExceeded
+	}
+	expectedMinChunks := int64(1)
+	if meta.Size > 0 {
+		expectedMinChunks = (meta.Size + int64(meta.ChunkSize) - 1) / int64(meta.ChunkSize)
+	}
+	if int64(meta.TotalChunks) != expectedMinChunks {
 		return protocol.ErrInvalidEnvelope
 	}
 	m.mu.Lock()
@@ -88,20 +104,25 @@ func (m *Manager) RegisterMeta(meta protocol.PlaintextFileMeta) error {
 
 // WriteChunk writes plaintext bytes at offset = chunkIndex * chunkSize using WriteAt
 // so out-of-order / concurrent chunks reassemble accurately. SHA-256 is computed only
-// after all chunks are present on disk.
+// after all chunks are present on disk (outside the manager mutex).
 func (m *Manager) WriteChunk(fileID string, chunkIndex int, plaintext []byte) (done bool, finalPath string, err error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	tr, ok := m.active[fileID]
 	if !ok {
+		m.mu.Unlock()
 		return false, "", ErrUnknownTransfer
 	}
 	if chunkIndex < 0 || chunkIndex >= tr.meta.TotalChunks {
+		m.mu.Unlock()
 		return false, "", protocol.ErrInvalidEnvelope
 	}
 	offset := int64(chunkIndex) * int64(tr.meta.ChunkSize)
+	if len(plaintext) > tr.meta.ChunkSize || offset+int64(len(plaintext)) > tr.meta.Size {
+		m.mu.Unlock()
+		return false, "", ErrSizeMismatch
+	}
 	if _, err := tr.file.WriteAt(plaintext, offset); err != nil {
+		m.mu.Unlock()
 		return false, "", err
 	}
 	if !tr.received[chunkIndex] {
@@ -109,17 +130,23 @@ func (m *Manager) WriteChunk(fileID string, chunkIndex int, plaintext []byte) (d
 		tr.gotCount++
 	}
 	if tr.gotCount < tr.meta.TotalChunks {
+		m.mu.Unlock()
 		return false, "", nil
 	}
+	// Detach from active map before slow disk sync / SHA-256 / rename
+	delete(m.active, fileID)
+	m.mu.Unlock()
 
 	// All chunks received: finalize file and verify full SHA-256 from disk
 	if err := tr.file.Sync(); err != nil {
+		_ = tr.file.Close()
+		_ = os.Remove(tr.partPath)
 		return false, "", err
 	}
 	if err := tr.file.Close(); err != nil {
+		_ = os.Remove(tr.partPath)
 		return false, "", err
 	}
-	delete(m.active, fileID)
 
 	info, err := os.Stat(tr.partPath)
 	if err != nil {
@@ -158,6 +185,13 @@ func (m *Manager) WriteChunk(fileID string, chunkIndex int, plaintext []byte) (d
 }
 
 func (m *Manager) CleanupStaleParts(now time.Time) (int, error) {
+	m.mu.Lock()
+	activePaths := make(map[string]bool, len(m.active))
+	for _, tr := range m.active {
+		activePaths[tr.partPath] = true
+	}
+	m.mu.Unlock()
+
 	entries, err := os.ReadDir(m.partDir)
 	if err != nil {
 		return 0, err
@@ -175,6 +209,9 @@ func (m *Manager) CleanupStaleParts(now time.Time) (int, error) {
 			continue
 		}
 		p := filepath.Join(m.partDir, e.Name())
+		if activePaths[p] {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue

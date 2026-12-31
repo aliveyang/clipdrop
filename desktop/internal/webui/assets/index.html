@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>跨端快投</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <span id="statusDot" class="dot"></span>
+          <div>
+            <h1>跨端快投</h1>
+            <p id="statusSub" class="sub">正在连接…</p>
+          </div>
+        </div>
+        <button id="openDirBtn" class="icon-btn" title="打开接收文件夹">📂</button>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="send">快投</button>
+        <button class="tab" data-tab="pair">配对与设备</button>
+        <button class="tab" data-tab="settings">历史与设置</button>
+      </nav>
+
+      <!-- Tab 1: Send -->
+      <section id="tab-send" class="panel">
+        <div class="row-between">
+          <label class="label" for="targetSelect">发送目标</label>
+          <select id="targetSelect" class="select">
+            <option value="">同房间全部其他设备</option>
+          </select>
+        </div>
+
+        <textarea
+          id="sendInput"
+          rows="5"
+          placeholder="输入文字发给其他电脑（Ctrl+Enter 快捷发送）…"
+        ></textarea>
+
+        <div class="btn-row">
+          <button id="sendTextBtn" class="btn primary">发送文字</button>
+          <button id="sendClipBtn" class="btn secondary">一键发剪贴板</button>
+        </div>
+
+        <div id="dropZone" class="dropzone">
+          <input id="filePicker" type="file" hidden />
+          <div class="drop-title">拖拽文件到这里，或点击选择</div>
+          <div class="drop-sub">端到端加密直传至同房间在线电脑（Windows ↔ Linux 互通）</div>
+        </div>
+
+        <p id="sendFeedback" class="feedback"></p>
+      </section>
+
+      <!-- Tab 2: Pairing & Devices -->
+      <section id="tab-pair" class="panel hidden">
+        <div class="card">
+          <h2>📱 手机扫码即用（零装 App）</h2>
+          <p class="hint">用手机相机或浏览器扫码，打开网页即可向本机及同房间电脑快投文字和文件。</p>
+          <div id="qrBox" class="qr-box"></div>
+          <div class="btn-row">
+            <button id="copyPairUrlBtn" class="btn secondary">复制手机配对链接</button>
+            <button id="rotateRoomBtn" class="btn danger-outline">重置配对码</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>💻 Windows ↔ Linux 电脑互联</h2>
+          <p class="hint">把邀请码粘贴到另一台电脑，两台电脑立即进入同一加密房间互发剪贴板和文件。</p>
+          <div class="btn-row">
+            <button id="genInviteBtn" class="btn primary">生成本机邀请码</button>
+          </div>
+          <div id="inviteBox" class="invite-box hidden">
+            <input id="inviteOutput" type="text" readonly />
+            <button id="copyInviteBtn" class="btn secondary">复制</button>
+          </div>
+          <div class="join-row">
+            <input id="joinInput" type="text" placeholder="在此粘贴另一台电脑的 clipdrop-pc:// 邀请码" />
+            <button id="joinBtn" class="btn secondary">加入房间</button>
+          </div>
+          <p id="pairFeedback" class="feedback"></p>
+        </div>
+
+        <div class="card">
+          <h2>在线设备</h2>
+          <ul id="deviceList" class="list"></ul>
+        </div>
+      </section>
+
+      <!-- Tab 3: History & Settings -->
+      <section id="tab-settings" class="panel hidden">
+        <div class="card">
+          <div class="row-between">
+            <h2>最近记录</h2>
+            <button id="clearHistoryBtn" class="link-btn">清空</button>
+          </div>
+          <ul id="historyList" class="list"></ul>
+        </div>
+
+        <div class="card">
+          <h2>偏好设置</h2>
+          <div class="field">
+            <label for="deviceNameInput">本机名称</label>
+            <input id="deviceNameInput" type="text" />
+          </div>
+          <div class="field">
+            <label for="relayUrlInput">中继服务地址</label>
+            <input id="relayUrlInput" type="url" placeholder="https://your-worker.workers.dev" />
+          </div>
+          <div class="field">
+            <label for="fileActionSelect">收到文件后剪贴板行为</label>
+            <select id="fileActionSelect" class="select full">
+              <option value="clipboard_file">复制文件本体（Ctrl+V 直接贴文件）</option>
+              <option value="copy_path">仅复制文件路径文本</option>
+            </select>
+          </div>
+          <label class="toggle">
+            <input id="notifyToggle" type="checkbox" />
+            <span>收到文字或文件时弹出桌面轻提示</span>
+          </label>
+          <label class="toggle">
+            <input id="dndToggle" type="checkbox" />
+            <span>暂停接收（免打扰，不改写本机剪贴板）</span>
+          </label>
+          <label class="toggle">
+            <input id="autostartToggle" type="checkbox" />
+            <span>开机自动静默启动进托盘</span>
+          </label>
+          <div class="btn-row">
+            <button id="saveSettingsBtn" class="btn primary">保存设置</button>
+          </div>
+          <p id="settingsFeedback" class="feedback"></p>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

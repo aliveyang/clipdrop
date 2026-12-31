@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	wsOpText   = 0x1
-	wsOpBinary = 0x2
-	wsOpClose  = 0x8
-	wsOpPing   = 0x9
-	wsOpPong   = 0xA
+	wsOpContinuation = 0x0
+	wsOpText         = 0x1
+	wsOpBinary       = 0x2
+	wsOpClose        = 0x8
+	wsOpPing         = 0x9
+	wsOpPong         = 0xA
+	maxWSMessageSize = 16 * 1024 * 1024
 )
 
 var (
@@ -47,11 +49,11 @@ func DialWS(wsURL string, headers http.Header, timeout time.Duration) (*WSConn, 
 	}
 	host := u.Host
 	isTLS := u.Scheme == "wss" || u.Scheme == "https"
-	if !strings.Contains(host, ":") {
+	if _, _, splitErr := net.SplitHostPort(host); splitErr != nil {
 		if isTLS {
-			host += ":443"
+			host = net.JoinHostPort(u.Hostname(), "443")
 		} else {
-			host += ":80"
+			host = net.JoinHostPort(u.Hostname(), "80")
 		}
 	}
 	dialer := &net.Dialer{Timeout: timeout}
@@ -63,6 +65,9 @@ func DialWS(wsURL string, headers http.Header, timeout time.Duration) (*WSConn, 
 	}
 	if err != nil {
 		return nil, err
+	}
+	if timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(timeout))
 	}
 
 	keyRaw := make([]byte, 16)
@@ -128,7 +133,12 @@ func DialWS(wsURL string, headers http.Header, timeout time.Duration) (*WSConn, 
 		_ = conn.Close()
 		return nil, fmt.Errorf("invalid Sec-WebSocket-Accept")
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return &WSConn{conn: conn, br: br}, nil
+}
+
+func (c *WSConn) SetReadDeadline(t time.Time) error {
+	return c.conn.SetReadDeadline(t)
 }
 
 func computeAcceptKey(secKey string) string {
@@ -178,23 +188,27 @@ func (c *WSConn) writeFrameLocked(opcode byte, payload []byte) error {
 	copy(hdr[idx:idx+4], mask[:])
 	idx += 4
 
-	masked := make([]byte, n)
+	frame := make([]byte, idx+n)
+	copy(frame[:idx], hdr[:idx])
 	for i := 0; i < n; i++ {
-		masked[i] = payload[i] ^ mask[i&3]
+		frame[idx+i] = payload[i] ^ mask[i&3]
 	}
-	if _, err := c.conn.Write(hdr[:idx]); err != nil {
-		return err
-	}
-	_, err := c.conn.Write(masked)
+	_, err := c.conn.Write(frame)
 	return err
 }
 
 func (c *WSConn) ReadMessage() (opcode byte, payload []byte, err error) {
+	var (
+		fragmenting bool
+		fragOpcode  byte
+		assembled   []byte
+	)
 	for {
 		var hdr [2]byte
 		if _, err = io.ReadFull(c.br, hdr[:]); err != nil {
 			return 0, nil, err
 		}
+		fin := (hdr[0] & 0x80) != 0
 		op := hdr[0] & 0x0F
 		masked := (hdr[1] & 0x80) != 0
 		length := uint64(hdr[1] & 0x7F)
@@ -212,7 +226,7 @@ func (c *WSConn) ReadMessage() (opcode byte, payload []byte, err error) {
 			}
 			length = binary.BigEndian.Uint64(ext[:])
 		}
-		if length > 16*1024*1024 {
+		if length > maxWSMessageSize || uint64(len(assembled))+length > maxWSMessageSize {
 			return 0, nil, errors.New("ws frame too large")
 		}
 		var mask [4]byte
@@ -238,8 +252,26 @@ func (c *WSConn) ReadMessage() (opcode byte, payload []byte, err error) {
 			continue
 		case wsOpClose:
 			return wsOpClose, nil, io.EOF
+		case wsOpContinuation:
+			if !fragmenting {
+				return 0, nil, errors.New("unexpected ws continuation frame")
+			}
+			assembled = append(assembled, buf...)
+			if fin {
+				return fragOpcode, assembled, nil
+			}
+		case wsOpText, wsOpBinary:
+			if fragmenting {
+				return 0, nil, errors.New("unexpected data frame during fragmentation")
+			}
+			if fin {
+				return op, buf, nil
+			}
+			fragmenting = true
+			fragOpcode = op
+			assembled = buf
 		default:
-			return op, buf, nil
+			return 0, nil, fmt.Errorf("unsupported ws opcode: 0x%x", op)
 		}
 	}
 }

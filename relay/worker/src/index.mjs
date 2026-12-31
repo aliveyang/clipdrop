@@ -68,7 +68,7 @@ async function verifyTurnstileIfConfigured(env, token, ip) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const cors = corsHeaders(request);
+    const cors = corsHeaders(request, env || {});
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: cors });

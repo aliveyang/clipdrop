@@ -5,8 +5,11 @@ const STORE_QUEUE = "offlineQueue";
 const MAX_QUEUE_ITEMS = 20;
 const QUEUE_TTL_MS = 24 * 3600 * 1000;
 
+let dbPromise = null;
+
 function openDb() {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -17,9 +20,19 @@ function openDb() {
         db.createObjectStore(STORE_QUEUE, { keyPath: "id" });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
+  return dbPromise;
 }
 
 export async function savePairing({ roomId, cryptoKey }) {
@@ -46,8 +59,9 @@ export async function loadPairing() {
 export async function clearPairing() {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_PAIRING, "readwrite");
+    const tx = db.transaction([STORE_PAIRING, STORE_QUEUE], "readwrite");
     tx.objectStore(STORE_PAIRING).delete("active");
+    tx.objectStore(STORE_QUEUE).clear();
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

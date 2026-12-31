@@ -1,5 +1,8 @@
 import {
+  base64UrlToBytes,
   chooseChunkSize,
+  decodeUtf8,
+  decryptBytes,
   encryptBytes,
   encryptJson,
   importRoomKey,
@@ -22,8 +25,24 @@ const state = {
   roomId: null,
   cryptoKey: null,
   wakeLock: null,
-  busy: false
+  busy: false,
+  statusTimer: null
 };
+
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+
+function friendlyError(codeOrMsg) {
+  const map = {
+    DEVICE_OFFLINE: "电脑当前离线，请确认电脑端已启动",
+    ACK_TIMEOUT: "电脑响应超时，请稍后重试",
+    RATE_LIMITED: "发送太频繁，请稍等片刻再试",
+    PAYLOAD_TOO_LARGE: "内容或文件过大，超出限制",
+    ROOM_NOT_FOUND: "配对已失效，请重新扫描电脑二维码",
+    UNAUTHORIZED: "房间鉴权失败，请重新扫码绑定",
+    DECRYPT_FAILED: "密钥不匹配，请重新扫码绑定"
+  };
+  return map[codeOrMsg] || codeOrMsg || "网络异常，请稍后重试";
+}
 
 function isStandalone() {
   return (
@@ -146,7 +165,49 @@ async function initPairing() {
   $("composer").classList.remove("hidden");
   await updateQueueBadge();
   await refreshRoomStatus();
-  setInterval(refreshRoomStatus, 10000);
+  if (state.statusTimer) clearInterval(state.statusTimer);
+  state.statusTimer = setInterval(refreshRoomStatus, 10000);
+
+  // Consume Web Share Target params if launched from Android share sheet
+  const sp = new URLSearchParams(window.location.search);
+  const sharedParts = [sp.get("shared_title"), sp.get("shared_text"), sp.get("shared_url")].filter(Boolean);
+  if (sharedParts.length > 0) {
+    $("textInput").value = sharedParts.join("\n");
+    window.history.replaceState(null, "", `/r/${state.roomId}`);
+    setFeedback("已载入分享内容，点击「发送文字」即可投递", "ok");
+  }
+  $("textInput").focus();
+}
+
+async function encryptOfflineItem(id, text, createdTs) {
+  const encRes = await encryptJson(state.cryptoKey, { text, createdTs }, {
+    roomId: state.roomId,
+    msgType: "text",
+    msgId: id,
+    fileId: "-",
+    chunkIndex: 0,
+    ts: createdTs
+  });
+  return { id, createdTs, iv: encRes.ivBase64url, ciphertext: encRes.ciphertextBase64url };
+}
+
+async function decryptOfflineItem(item) {
+  if (typeof item.text === "string") return item.text; // backward compatibility
+  const plain = await decryptBytes(
+    state.cryptoKey,
+    base64UrlToBytes(item.iv),
+    base64UrlToBytes(item.ciphertext),
+    {
+      roomId: state.roomId,
+      msgType: "text",
+      msgId: item.id,
+      fileId: "-",
+      chunkIndex: 0,
+      ts: item.createdTs
+    }
+  );
+  const parsed = JSON.parse(decodeUtf8(plain));
+  return parsed.text || "";
 }
 
 async function sendTextPayload(text, createdTs = Date.now(), fromQueueId = null) {
@@ -183,16 +244,22 @@ async function sendTextPayload(text, createdTs = Date.now(), fromQueueId = null)
   if (res.status === 409 || !res.ok) {
     const errBody = await res.json().catch(() => ({}));
     if (res.status === 409 && !fromQueueId) {
-      await enqueueOfflineText({ id: randomId(12), text, createdTs });
+      const qid = randomId(12);
+      const encryptedItem = await encryptOfflineItem(qid, text, createdTs);
+      await enqueueOfflineText(encryptedItem);
       await updateQueueBadge();
       setStatus("warn", "已暂存待补发");
-      setFeedback("电脑离线，已暂存本地队列，恢复后点「补发离线队列」", "error");
+      setFeedback("电脑离线，已加密暂存本地队列，电脑上线后点「补发离线队列」", "error");
       return false;
     }
-    throw new Error(errBody.code || `HTTP ${res.status}`);
+    throw new Error(friendlyError(errBody.code || `HTTP ${res.status}`));
   }
 
   const out = await res.json();
+  if (!out.delivered || out.delivered < 1) {
+    const firstCode = (out.acks && out.acks[0] && out.acks[0].code) || "ACK_TIMEOUT";
+    throw new Error(friendlyError(firstCode));
+  }
   if (fromQueueId) await removeOfflineItem(fromQueueId);
   await updateQueueBadge();
   const lockedCount = (out.acks || []).filter((a) => a.status === "locked").length;
@@ -231,7 +298,8 @@ async function handleRetryQueue() {
   try {
     let sent = 0;
     for (const item of items) {
-      const ok = await sendTextPayload(item.text, item.createdTs, item.id);
+      const plainText = await decryptOfflineItem(item);
+      const ok = await sendTextPayload(plainText, item.createdTs, item.id);
       if (ok) sent++;
       else break;
     }
@@ -246,6 +314,11 @@ async function handleRetryQueue() {
 
 async function handleFileSelect(file) {
   if (!file || state.busy || !state.cryptoKey) return;
+  if (file.size > MAX_FILE_BYTES) {
+    setFeedback(`文件超过 50 MB 上限（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB）`, "error");
+    $("fileInput").value = "";
+    return;
+  }
   state.busy = true;
   const progressWrap = $("progressWrap");
   const progressFill = $("progressFill");
@@ -304,19 +377,26 @@ async function handleFileSelect(file) {
     });
     if (!metaRes.ok) {
       const e = await metaRes.json().catch(() => ({}));
-      throw new Error(e.code || `meta HTTP ${metaRes.status}`);
+      throw new Error(friendlyError(e.code || `meta HTTP ${metaRes.status}`));
+    }
+    const metaOut = await metaRes.json();
+    if (!metaOut.delivered || metaOut.delivered < 1) {
+      const code = (metaOut.acks && metaOut.acks[0] && metaOut.acks[0].code) || "ACK_TIMEOUT";
+      throw new Error(friendlyError(code));
     }
 
-    // 2. Upload chunks with concurrency = 2 using formalized binary X-* headers
+    // 2. Upload chunks with concurrency = 2, up to 3 retries per chunk, and shared abort flag
     let completed = 0;
+    let aborted = false;
     const queue = Array.from({ length: totalChunks }, (_, i) => i);
 
-    async function worker() {
-      while (queue.length > 0) {
-        const idx = queue.shift();
-        const start = idx * chunkSize;
-        const end = Math.min(file.size, start + chunkSize);
-        const slice = new Uint8Array(fileBuf.slice(start, end));
+    async function sendChunkWithRetry(idx) {
+      const start = idx * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
+      const slice = new Uint8Array(fileBuf.slice(start, end));
+      let lastErr;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (aborted) return;
         const msgId = randomId(12);
         const ts = Date.now();
         const encChunk = await encryptBytes(state.cryptoKey, slice, {
@@ -327,27 +407,48 @@ async function handleFileSelect(file) {
           chunkIndex: idx,
           ts
         });
-
-        const res = await fetch("/api/send", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-Envelope-Version": "1",
-            "X-Msg-Type": "file-chunk",
-            "X-Room-Id": state.roomId,
-            "X-Msg-Id": msgId,
-            "X-File-Id": fileId,
-            "X-Chunk-Index": String(idx),
-            "X-Total-Chunks": String(totalChunks),
-            "X-Ts": String(ts),
-            "X-IV": encChunk.ivBase64url
-          },
-          body: encChunk.ciphertext
-        });
-        if (!res.ok) {
-          const e = await res.json().catch(() => ({}));
-          throw new Error(e.code || `chunk ${idx} HTTP ${res.status}`);
+        try {
+          const res = await fetch("/api/send", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-Envelope-Version": "1",
+              "X-Msg-Type": "file-chunk",
+              "X-Room-Id": state.roomId,
+              "X-Msg-Id": msgId,
+              "X-File-Id": fileId,
+              "X-Chunk-Index": String(idx),
+              "X-Total-Chunks": String(totalChunks),
+              "X-Ts": String(ts),
+              "X-IV": encChunk.ivBase64url
+            },
+            body: encChunk.ciphertext
+          });
+          if (!res.ok) {
+            const e = await res.json().catch(() => ({}));
+            throw new Error(friendlyError(e.code || `分块 ${idx + 1} 失败 (HTTP ${res.status})`));
+          }
+          const out = await res.json();
+          if (!out.delivered || out.delivered < 1) {
+            const code = (out.acks && out.acks[0] && out.acks[0].code) || "ACK_TIMEOUT";
+            throw new Error(friendlyError(code));
+          }
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (aborted) return;
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
         }
+      }
+      aborted = true;
+      throw lastErr;
+    }
+
+    async function worker() {
+      while (!aborted && queue.length > 0) {
+        const idx = queue.shift();
+        await sendChunkWithRetry(idx);
+        if (aborted) return;
         completed += 1;
         const pct = Math.round((completed / totalChunks) * 100);
         progressFill.style.width = `${pct}%`;
@@ -355,7 +456,9 @@ async function handleFileSelect(file) {
       }
     }
 
-    await Promise.all([worker(), worker()]);
+    const settled = await Promise.allSettled([worker(), worker()]);
+    const failed = settled.find((r) => r.status === "rejected");
+    if (failed) throw failed.reason;
     setStatus("ok", "文件已发送");
     setFeedback(`已发送 ${file.name}（${totalChunks} 块）`, "ok");
   } catch (err) {
@@ -369,6 +472,18 @@ async function handleFileSelect(file) {
 }
 
 $("sendTextBtn").addEventListener("click", () => handleSendText());
+$("pasteSendBtn").addEventListener("click", async () => {
+  try {
+    const clip = await navigator.clipboard.readText();
+    if (!clip || !clip.trim()) {
+      setFeedback("手机剪贴板为空", "error");
+      return;
+    }
+    await handleSendText(clip);
+  } catch {
+    setFeedback("浏览器未授权读取剪贴板，请长按输入框手动粘贴", "error");
+  }
+});
 $("testSendBtn").addEventListener("click", () => handleSendText("跨端快投配对测试成功 ✅"));
 $("retryQueueBtn").addEventListener("click", () => handleRetryQueue());
 $("fileInput").addEventListener("change", (e) => {

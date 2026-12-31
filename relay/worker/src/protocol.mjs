@@ -16,17 +16,30 @@ export const SECURITY_HEADERS = {
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https: wss:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
 };
 
-export function corsHeaders(request) {
+export function corsHeaders(request, env = {}) {
   const origin = request.headers.get("Origin");
   const headers = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Content-Type, X-PC-Auth-Token, X-Invite-Secret, X-Turnstile-Token, X-Envelope-Version, X-Msg-Type, X-Room-Id, X-Msg-Id, X-File-Id, X-Chunk-Index, X-Total-Chunks, X-Ts, X-IV",
+      "Content-Type, X-PC-Auth-Token, X-Invite-Secret, X-Turnstile-Token, X-Envelope-Version, X-Msg-Type, X-Room-Id, X-Msg-Id, X-File-Id, X-Chunk-Index, X-Total-Chunks, X-Ts, X-IV, X-Device-Id, X-Target-Device-Id",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
   if (origin) {
-    headers["Access-Control-Allow-Origin"] = origin;
+    const reqOrigin = new URL(request.url).origin;
+    const allowedList = String(env.ALLOWED_ORIGINS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const isLocalhost = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
+    if (
+      origin === reqOrigin ||
+      isLocalhost ||
+      allowedList.includes("*") ||
+      allowedList.includes(origin)
+    ) {
+      headers["Access-Control-Allow-Origin"] = origin;
+    }
   }
   return headers;
 }
@@ -92,6 +105,12 @@ export function validateJsonEnvelope(env) {
     if (!Number.isInteger(env.totalChunks) || env.totalChunks < 1) return "Invalid totalChunks";
     if (env.chunkIndex >= env.totalChunks) return "chunkIndex out of bounds";
   }
+  if (env.deviceId !== undefined && !RE_DEVICE_ID.test(env.deviceId || "")) {
+    return "Invalid deviceId";
+  }
+  if (env.targetDeviceId !== undefined && !RE_DEVICE_ID.test(env.targetDeviceId || "")) {
+    return "Invalid targetDeviceId";
+  }
   return null;
 }
 
@@ -105,6 +124,8 @@ export function parseBinaryChunkHeaders(headers) {
   const totalChunksStr = headers.get("X-Total-Chunks") || "";
   const tsStr = headers.get("X-Ts") || "";
   const iv = headers.get("X-IV") || "";
+  const deviceId = headers.get("X-Device-Id") || "";
+  const targetDeviceId = headers.get("X-Target-Device-Id") || "";
 
   if (version !== "1") return { error: "X-Envelope-Version must be 1" };
   if (msgType !== "file-chunk") return { error: "X-Msg-Type must be file-chunk" };
@@ -115,23 +136,26 @@ export function parseBinaryChunkHeaders(headers) {
   if (!RE_POS_INT.test(totalChunksStr)) return { error: "Invalid X-Total-Chunks" };
   if (!RE_NON_NEG_INT.test(tsStr)) return { error: "Invalid X-Ts" };
   if (!RE_IV_B64URL.test(iv)) return { error: "Invalid X-IV" };
+  if (deviceId && !RE_DEVICE_ID.test(deviceId)) return { error: "Invalid X-Device-Id" };
+  if (targetDeviceId && !RE_DEVICE_ID.test(targetDeviceId)) return { error: "Invalid X-Target-Device-Id" };
 
   const chunkIndex = Number(chunkIndexStr);
   const totalChunks = Number(totalChunksStr);
   const ts = Number(tsStr);
   if (chunkIndex >= totalChunks) return { error: "X-Chunk-Index out of bounds" };
 
-  return {
-    meta: {
-      v: 1,
-      type: "file-chunk",
-      roomId,
-      msgId,
-      fileId,
-      chunkIndex,
-      totalChunks,
-      ts,
-      iv
-    }
+  const meta = {
+    v: 1,
+    type: "file-chunk",
+    roomId,
+    msgId,
+    fileId,
+    chunkIndex,
+    totalChunks,
+    ts,
+    iv
   };
+  if (deviceId) meta.deviceId = deviceId;
+  if (targetDeviceId) meta.targetDeviceId = targetDeviceId;
+  return { meta };
 }
