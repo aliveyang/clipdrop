@@ -53,10 +53,14 @@ function renderState(st) {
   for (const p of peers) {
     const opt = document.createElement("option");
     opt.value = p.deviceId;
-    opt.textContent = `${p.name}${p.status === "locked" ? " (锁屏)" : ""}`;
+    const tag = p.kind === "pwa" ? "📱 " : "💻 ";
+    opt.textContent = `${tag}${p.name}${p.status === "locked" ? " (锁屏)" : ""}`;
     sel.appendChild(opt);
   }
   sel.value = prevVal;
+
+  renderIncomingOffers(st.incomingOffers || []);
+  renderOutgoingOffers(st.outgoingOffers || []);
 
   // QR code
   if (st.pairingUrl) {
@@ -77,7 +81,8 @@ function renderState(st) {
     for (const d of allDevs) {
       const li = document.createElement("li");
       const isSelf = d.deviceId === st.deviceId;
-      li.innerHTML = `<span>${escapeHtml(d.name)}${isSelf ? " (本机)" : ""}</span><span class="meta">${d.status === "locked" ? "锁屏" : "在线"}</span>`;
+      const icon = d.kind === "pwa" ? "📱" : "💻";
+      li.innerHTML = `<span>${icon} ${escapeHtml(d.name)}${isSelf ? " (本机)" : ""}</span><span class="meta">${d.status === "locked" ? "锁屏" : "在线"}</span>`;
       devUl.appendChild(li);
     }
   }
@@ -121,6 +126,138 @@ function renderState(st) {
   $("autostartToggle").checked = Boolean(st.autostart);
 }
 
+function formatBytes(n) {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n || 0} B`;
+}
+
+function formatRemain(expiresAt) {
+  const sec = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function renderIncomingOffers(offers) {
+  const card = $("incomingOffersCard");
+  const ul = $("incomingOffersList");
+  if (!offers.length) {
+    card.classList.add("hidden");
+    ul.innerHTML = "";
+    return;
+  }
+  card.classList.remove("hidden");
+  ul.innerHTML = "";
+  for (const o of offers) {
+    const li = document.createElement("li");
+    li.className = "offer-item";
+    let statusLine = "";
+    if (o.status === "pending") {
+      statusLine = `来自 ${o.senderName || "其他设备"} · ${formatBytes(o.size)} · 剩余 ${formatRemain(o.expiresAt)}`;
+    } else if (o.status === "receiving") {
+      const pct = o.totalChunks > 0 ? Math.min(100, Math.round((o.receivedChunks / o.totalChunks) * 100)) : 0;
+      statusLine = `正在接收 ${pct}% (${o.receivedChunks}/${o.totalChunks}) · ${formatBytes(o.size)}`;
+    } else if (o.status === "done") {
+      statusLine = `已接收完成 · ${formatBytes(o.size)}`;
+    } else if (o.status === "expired") {
+      statusLine = `已过期 · ${formatBytes(o.size)}`;
+    } else {
+      statusLine = `${o.error || "已取消"} · ${formatBytes(o.size)}`;
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "offer-actions";
+    if (o.status === "pending") {
+      const acceptBtn = document.createElement("button");
+      acceptBtn.className = "btn primary sm";
+      acceptBtn.textContent = "接收";
+      acceptBtn.addEventListener("click", async () => {
+        acceptBtn.disabled = true;
+        try {
+          await api("/api/local/accept-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fileId: o.fileId })
+          });
+          await refresh();
+        } catch (err) {
+          setMsg("sendFeedback", err.message, "err");
+          acceptBtn.disabled = false;
+        }
+      });
+      actions.appendChild(acceptBtn);
+    }
+    const dismissBtn = document.createElement("button");
+    dismissBtn.className = "btn secondary sm";
+    dismissBtn.textContent = o.status === "pending" ? "忽略" : "关闭";
+    dismissBtn.addEventListener("click", async () => {
+      await api("/api/local/dismiss-file", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileId: o.fileId })
+      }).catch(() => {});
+      await refresh();
+    });
+    actions.appendChild(dismissBtn);
+
+    const info = document.createElement("div");
+    info.className = "offer-info";
+    info.innerHTML = `<div class="offer-name" title="${escapeHtml(o.name)}">${escapeHtml(o.name)}</div><div class="meta">${escapeHtml(statusLine)}</div>`;
+    li.appendChild(info);
+    li.appendChild(actions);
+    ul.appendChild(li);
+  }
+}
+
+function renderOutgoingOffers(offers) {
+  const card = $("outgoingOffersCard");
+  const ul = $("outgoingOffersList");
+  const visible = offers.filter((o) => o.status === "active" || o.activeTransfers > 0);
+  if (!visible.length) {
+    card.classList.add("hidden");
+    ul.innerHTML = "";
+    return;
+  }
+  card.classList.remove("hidden");
+  ul.innerHTML = "";
+  for (const o of visible) {
+    const li = document.createElement("li");
+    li.className = "offer-item";
+    const metaText =
+      o.status === "active"
+        ? `${formatBytes(o.size)} · 剩余 ${formatRemain(o.expiresAt)} · 传输中 ${o.activeTransfers} / 已领 ${o.completedCount}`
+        : `${formatBytes(o.size)} · 已过期（进行中传输 ${o.activeTransfers}）`;
+    const info = document.createElement("div");
+    info.className = "offer-info";
+    info.innerHTML = `<div class="offer-name" title="${escapeHtml(o.name)}">${escapeHtml(o.name)}</div><div class="meta">${escapeHtml(metaText)}</div>`;
+
+    const actions = document.createElement("div");
+    actions.className = "offer-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.className = "btn danger-outline sm";
+    cancelBtn.textContent = "取消分享";
+    cancelBtn.addEventListener("click", async () => {
+      cancelBtn.disabled = true;
+      try {
+        await api("/api/local/cancel-offer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fileId: o.fileId })
+        });
+        await refresh();
+      } catch (err) {
+        setMsg("sendFeedback", err.message, "err");
+        cancelBtn.disabled = false;
+      }
+    });
+    actions.appendChild(cancelBtn);
+    li.appendChild(info);
+    li.appendChild(actions);
+    ul.appendChild(li);
+  }
+}
+
 function escapeHtml(s) {
   return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
@@ -162,13 +299,13 @@ async function sendText() {
 
 async function sendFile(file) {
   if (!file) return;
-  setMsg("sendFeedback", `正在加密发送 ${file.name}…`);
+  setMsg("sendFeedback", `正在发送文件通知 ${file.name}…`);
   try {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("targetDeviceId", $("targetSelect").value);
     const res = await api("/api/local/send-file", { method: "POST", body: fd });
-    setMsg("sendFeedback", `已发送 ${file.name} 至 ${res.delivered} 台设备`, "ok");
+    setMsg("sendFeedback", `已向 ${res.delivered} 台设备发出通知，等待对方点击「接收」`, "ok");
     await refresh();
   } catch (err) {
     setMsg("sendFeedback", err.message, "err");
@@ -295,4 +432,6 @@ $("saveSettingsBtn").addEventListener("click", async () => {
 });
 
 refresh();
-setInterval(refresh, 5000);
+setInterval(() => {
+  if (!document.hidden) refresh();
+}, 2000);

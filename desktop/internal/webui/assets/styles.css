@@ -187,8 +187,8 @@ textarea:focus, input:focus, .select:focus { border-color: var(--primary); }
 .drop-sub { font-size: 12px; color: var(--muted); }
 
 .qr-box {
-  width: 210px;
-  height: 210px;
+  width: 240px;
+  height: 240px;
   margin: 10px auto;
   border-radius: 10px;
   overflow: hidden;
@@ -253,3 +253,31 @@ textarea:focus, input:focus, .select:focus { border-color: var(--primary); }
 }
 .feedback.ok { color: var(--ok); }
 .feedback.err { color: #fca5a5; }
+
+.offer-card {
+  border-color: var(--primary);
+}
+.offer-item {
+  align-items: center;
+}
+.offer-info {
+  min-width: 0;
+  flex: 1;
+}
+.offer-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.offer-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.btn.sm {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+}

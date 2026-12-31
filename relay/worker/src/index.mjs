@@ -133,7 +133,7 @@ export default {
       return withCors(res, cors);
     }
 
-    if (request.method === "GET" && url.pathname === "/ws/pc") {
+    if (request.method === "GET" && (url.pathname === "/ws/pc" || url.pathname === "/ws/pwa")) {
       const roomId = url.searchParams.get("roomId") || "";
       if (!RE_ROOM_ID.test(roomId)) {
         return errorResponse("INVALID_ENVELOPE", 400, "Invalid roomId", cors);
@@ -181,7 +181,8 @@ export default {
     if (env.ASSETS) {
       let assetUrl = new URL(request.url);
       if (url.pathname.startsWith("/r/")) {
-        assetUrl.pathname = "/index.html";
+        // Request "/" instead of "/index.html" to avoid Cloudflare Assets 307 redirect stripping /r/<roomId>
+        assetUrl.pathname = "/";
       }
       const assetRes = await env.ASSETS.fetch(new Request(assetUrl.toString(), request));
       const headers = new Headers(assetRes.headers);

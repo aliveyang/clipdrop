@@ -1,86 +1,131 @@
-# 跨端快投（ClipDrop）
+<div align="center">
 
-极轻零 CGO 单文件桌面端（Windows / Linux）+ 零安装扫码 PWA + 零知识端到端加密（`AES-256-GCM`）的跨网快投工具。  
-支持 **手机 → 电脑** 语音/文字/文件直投，以及 **Windows ↔ Linux 电脑双向互联**。
+# 跨端快投 · ClipDrop
+
+**极轻零 CGO 桌面客户端 + 零安装扫码 PWA + 零知识端到端加密（`AES-256-GCM`）的跨网快投工具**
+
+Windows · Linux · Android / iOS 浏览器三端双向互通，文字即发即贴，文件两阶段确认按需传输
+
+[![Release](https://img.shields.io/github/v/release/aliveyang/clipdrop?style=flat-square&color=0ea5e9)](https://github.com/aliveyang/clipdrop/releases)
+[![Go](https://img.shields.io/badge/Go-Zero--CGO-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![Cloudflare Workers](https://img.shields.io/badge/Relay-Cloudflare%20Workers-F38020?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
+[![E2EE](https://img.shields.io/badge/Crypto-AES--256--GCM-22c55e?style=flat-square)](#安全模型)
+[![License](https://img.shields.io/github/license/aliveyang/clipdrop?style=flat-square)](LICENSE)
+
+[核心特性](#核心特性) · [传输机制](#传输机制) · [快速开始](#快速开始) · [安全模型](#安全模型) · [开发与构建](#开发与构建)
+
+</div>
 
 ---
 
 ## 核心特性
 
-- **开箱即用，零命令行门槛**：
-  - **Windows**（约 `7.5 MB`，纯 Go 零 CGO）：双击无黑框运行、单实例防多开、原生系统托盘与轻气泡提示、免管理员一键开机自启。
-  - **Linux**（约 `9.0 MB`，纯 Go 零 CGO）：纯 Go DBus 系统托盘（StatusNotifierItem + DBusMenu）与桌面通知，**无需安装 GTK / WebKit 依赖**，兼容 GNOME / KDE / Wayland / X11。
-  - **统一内嵌控制面板**：点击托盘图标以无地址栏独立小窗（Chromium/Edge `--app` 模式）打开，提供文字快投、一键发剪贴板、文件拖拽发送、手机扫码、电脑互联、历史记录与设置。
-- **收到即 `Ctrl+V`**：
-  - 文字直接写入系统剪贴板（UTF-8 无损，Windows 自动处理 CRLF 与锁屏暂存）。
-  - 图片/文件自动落盘至 `~/Downloads/ClipRelay/`，并默认以**文件本体**写入剪贴板（Windows `CF_HDROP` / Linux `text/uri-list`），在微信、飞书、资源管理器、浏览器上传框中直接 `Ctrl+V` 即可粘贴文件，也可一键切换为“仅复制文件路径”。
-- **Windows ↔ Linux ↔ 手机全端互联**：
-  - 同房间多台电脑互发文字与文件，中继自动排除发送方避免回环，并支持定向投递给指定设备。
-  - 手机端零安装扫码即开 PWA，支持“粘贴并发送”、Android 系统分享菜单直投（Web Share Target）与加密离线暂存队列。
-- **零知识端到端加密（E2EE）**：
-  - 256-bit 房间主密钥 `K` 仅存于配对 URL 的 `#<K>` 锚点中，永不发送到服务端。
-  - 全链路 `AES-256-GCM` + 规范 AAD 认证 + 防重放窗口 + Windows NTFS Mark-of-the-Web（`:Zone.Identifier`）+ 文件名安全清洗。
+- **文字秒达剪贴板**：桌面端收到文字立即写入系统剪贴板（支持 Windows 锁屏暂存、解锁自动写入）；手机 PWA 在线时同步展示文字卡片，一键复制。
+- **文件两阶段握手确认**：发文件先广播轻量通知（文件名、大小、来源、5 分钟倒计时），**不自动落盘**；Windows、Linux、手机谁需要谁点「接收」，支持多端独立拉取，也支持发送端随时「取消分享」立即中止传输。
+- **收到文件即 `Ctrl+V`**：桌面端确认接收后自动校验 SHA-256 并保存至 `~/Downloads/ClipRelay/`，默认以**文件本体**写入系统剪贴板（Windows `CF_HDROP` / Linux `text/uri-list`），在微信、飞书、浏览器上传框直接 `Ctrl+V` 即可粘贴。
+- **极轻单文件、零运行时依赖**：Windows（~7.6 MB）与 Linux（~9.1 MB）均为纯 Go 零 CGO 单文件，无需安装 GTK / WebKit / Node 运行环境，内置原生托盘与无地址栏独立控制面板。
+- **零知识端到端加密**：房间主密钥 `K` 仅存于配对链接 `#` 片段与本地设备中，中继只转发密文、零落盘存储。
+
+### 三端能力一览
+
+| 能力 | Windows 桌面端 | Linux 桌面端 | 手机 / 网页 PWA |
+| :--- | :---: | :---: | :---: |
+| 发送文字 / 剪贴板 | ✅ | ✅ | ✅（含粘贴并发送、系统分享菜单） |
+| 接收文字 | ✅ 自动写剪贴板 | ✅ 自动写剪贴板 | ✅ 实时卡片 + 一键复制 |
+| 发送文件（Offer → 按需推送） | ✅ 最高 200 MB | ✅ 最高 200 MB | ✅ 最高 200 MB |
+| 接收文件（手动确认后下载） | ✅ 自动落盘 + 写剪贴板 | ✅ 自动落盘 + 写剪贴板 | ✅ 浏览器下载（>50 MB 内存提醒） |
+| 系统托盘与桌面通知 | ✅ 原生 Win32 托盘 | ✅ 纯 Go DBus 托盘 | —（支持添加到主屏幕） |
+| 离线文本暂存队列 | — | — | ✅ IndexedDB 加密暂存 |
 
 ---
 
-## 快速上手
+## 传输机制
 
-### 1. 部署你自己的中继服务（Cloudflare Workers，免费额度足够日常使用）
+文件传输采用**零中继存储的实时两阶段握手**，避免大文件在多台电脑上无差别自动落盘：
 
-为了保持仓库干净与个人配置隔离，请使用被 `.gitignore` 忽略的 `wrangler.local.toml` 存放你的自定义域名或私密配置：
+```mermaid
+sequenceDiagram
+    participant S as 发送端 (PC / 手机)
+    participant R as Cloudflare Relay (零存储)
+    participant A as 接收端 A (如 Linux)
+    participant B as 接收端 B (如 Windows)
+
+    S->>R: 1. 加密 file-offer (文件名 / 大小 / 5分钟有效)
+    R-->>A: 推送待接收卡片 + 系统通知
+    R-->>B: 推送待接收卡片 + 系统通知
+    Note over A,B: 未点击「接收」前不传输任何文件分片
+    A->>R: 2. 用户点击「接收」→ 发送 file-accept (定向发送端)
+    R-->>S: 转发 file-accept
+    S->>R: 3. 加密 file-meta + 二进制 file-chunk (定向 A)
+    R-->>A: 实时转发分片 → 校验 SHA-256 → 落盘并写入剪贴板
+    Note over B: B 未受影响；有效期内若需要也可独立点击「接收」
+```
+
+> **边界规则**：5 分钟到期后仅拒绝新的接收请求，已开始的传输会继续跑完；发送端主动点击「取消分享」或断线时，所有端卡片立即失效并中止进行中的传输。
+
+---
+
+## 快速开始
+
+### 第 1 步：部署中继服务（Cloudflare Workers，免费额度即可）
+
+> 使用被 `.gitignore` 忽略的 `wrangler.local.toml` 隔离你的自定义域名和私密配置。
 
 ```powershell
 cd relay/worker
 npm install
 npx wrangler login
 
-# 复制模板为本地私有配置（已被 .gitignore 忽略，不会提交到 Git）
+# 复制模板为本地私有配置（不会被提交到 Git）
 Copy-Item wrangler.toml wrangler.local.toml
-# 如需绑定自定义域名，可在 wrangler.local.toml 中添加 routes 配置
+# 如需自定义域名，可在 wrangler.local.toml 中配置 routes
 
-# 使用本地私有配置部署
+# 部署中继 Worker（同时托管手机端 PWA 静态页面）
 npm run deploy:local
 ```
 
-### 2. 启动桌面客户端（Windows / Linux）
+### 第 2 步：启动桌面客户端（Windows / Linux）
 
-从 [Releases](https://github.com/aliveyang/clipdrop/releases) 下载对应平台的单文件二进制：
+前往 [Releases](https://github.com/aliveyang/clipdrop/releases) 下载对应平台的单文件二进制：
 
-- **Windows**：双击 `clipdrop-windows-amd64.exe`。
-- **Linux**：赋予执行权限后运行：
+- **Windows**：双击 `clipdrop-windows-amd64.exe` 即可运行（无黑框，常驻托盘）。
+- **Linux**：
   ```bash
   chmod +x clipdrop-linux-amd64
   ./clipdrop-linux-amd64
   ```
-  > Linux 剪贴板依赖系统工具：Wayland 请安装 `wl-clipboard`（`wl-copy` / `wl-paste`），X11 请安装 `xclip` 或 `xsel`。
 
-首次启动会自动弹出独立小窗：
-1. 在 **「历史与设置」** 中填入你的 Workers 中继地址（例如 `https://your-worker.workers.dev`）并保存。
+<details>
+<summary>Linux 剪贴板依赖说明（点击展开）</summary>
+
+- **Wayland**：需安装 `wl-clipboard`（提供 `wl-copy` / `wl-paste`）。
+- **X11**：需安装 `xclip` 或 `xsel`。
+- 托盘图标基于纯 Go DBus（StatusNotifierItem + DBusMenu），兼容 GNOME（需 AppIndicator 扩展）与 KDE，无需 GTK。
+
+</details>
+
+### 第 3 步：配对设备
+
+首次启动会自动打开控制面板：
+
+1. 在 **「历史与设置」** 填入你的中继地址（例如 `https://your-worker.workers.dev`）并保存。
 2. 切到 **「配对与设备」**：
-   - **绑定手机**：用手机相机或浏览器扫描二维码，打开网页即可投递（可「添加到主屏幕」作为独立 PWA 使用）。
-   - **Windows ↔ Linux 电脑互联**：在第一台电脑点击 **「生成本机邀请码」**，复制到另一台电脑的 **「加入房间」** 输入框中提交，两台电脑即可进入同一加密房间互发剪贴板和文件。
+   - **绑定手机**：用手机相机或浏览器扫描二维码，自动完成绑定（支持「添加到主屏幕」作为独立应用使用）。
+   - **Windows ↔ Linux 互联**：在一台电脑点击 **「生成本机邀请码」**，粘贴到另一台电脑的 **「加入房间」** 提交即可互通。
 
-> **安全提醒**：手机扫码链接不包含电脑端鉴权凭证（`pcAuthToken`），只能发送；而“电脑邀请码”（`clipdrop-pc://...`）包含完整房间凭据，请**仅用于绑定你自己的其他电脑，切勿分享给他人**。
+<details>
+<summary>日常托盘操作 & CLI 进阶参数（点击展开）</summary>
 
-### 3. 日常使用与托盘菜单
+**托盘菜单**：
+- 左键托盘图标：打开独立控制面板（拖拽文件、`Ctrl+Enter` 发文字、查看待接收卡片与历史）。
+- 右键托盘图标：打开面板 / 一键发送当前剪贴板 / 打开接收目录 / 免打扰 / 开机自启 / 退出。
 
-- **左键点击托盘图标**：打开独立小窗（支持拖拽文件、`Ctrl+Enter` 发文字、查看历史与在线设备）。
-- **右键点击托盘图标**：
-  - `打开跨端快投`
-  - `发送当前剪贴板`（不打开窗口，直接把本机剪贴板文字发给其他在线电脑）
-  - `打开接收文件夹`
-  - `暂停接收（免打扰）`
-  - `开机自动启动`
-  - `退出`
-
-### 4. 进阶命令行参数（可选）
-
-桌面端同时保留完整 CLI 模式，适合无头服务器、脚本集成或自动化测试：
+**命令行参数**（支持无头服务器与自动化脚本）：
 
 ```text
 --headless          无 GUI/托盘/本地 WebUI 模式运行
---silent            静默启动进系统托盘，不自动弹出小窗（开机自启默认使用）
---relay-url <url>   覆盖中继服务地址（也可通过环境变量 CLIPDROP_RELAY 指定）
+--silent            静默启动进系统托盘，不自动弹出小窗
+--relay-url <url>   覆盖中继服务地址（亦支持环境变量 CLIPDROP_RELAY）
 --save-dir <dir>    覆盖文件默认接收目录
 --device-name <n>   覆盖本机显示名称
 --config <path>     指定自定义 config.json 路径
@@ -90,50 +135,61 @@ npm run deploy:local
 --version           显示版本号
 ```
 
+</details>
+
 ---
 
-## 从源码构建与验证
+## 安全模型
 
-### 本地构建单文件二进制（纯 Go 零 CGO）
+ClipDrop 采用**零知识加密 + 最小权限凭证隔离**设计：
 
-可在构建时通过 `-RelayURL`（Windows）或 `RELAY_URL`（Linux）预置默认中继地址，实现真正的双击免配置分发：
+| 凭证 | 持有端 | 服务端存储 | 权限范围 |
+| :--- | :--- | :--- | :--- |
+| **房间主密钥 `K`**（256-bit） | 桌面端 & 手机 PWA | **永不上传** | 全链路 `AES-256-GCM` 端到端加解密与 AAD 认证 |
+| **`pcAuthToken`** | 仅桌面端（含电脑邀请码） | `SHA-256` 哈希 | 注册房间、桌面端 `/ws/pc` 接入、吊销房间 `/api/room/revoke` |
+| **`pwaAuthToken`** | 桌面端 & 手机 PWA（二维码 `#` 片段） | `SHA-256` 哈希 | 仅限 `/ws/pwa` 接入（经 `Sec-WebSocket-Protocol` 校验），**无权吊销房间** |
+
+- **零落盘中继**：Durable Object 仅在内存中转发 WebSocket 帧与 ACK，不缓存任何消息或文件；设备离线直接返回 `409 DEVICE_OFFLINE`。
+- **防未授权写盘**：接收端仅接受用户已点击「接收」的 `fileId`，任何未经确认的 `file-meta` / `file-chunk` 一律拒收（`NOT_ACCEPTED`）。
+- **防本地跨站与文件投毒**：桌面内嵌 WebUI 仅监听 `127.0.0.1` 随机端口并校验 `Host`/`Origin`/`HttpOnly; SameSite=Strict` Cookie；落地文件执行跨平台文件名清洗与 Windows NTFS Mark-of-the-Web（`:Zone.Identifier`）标记。
+- **不可导出密钥**：手机 PWA 以 `extractable: false` 将 `CryptoKey` 持久化至 IndexedDB，降低 XSS 窃取风险。
+
+---
+
+## 开发与构建
+
+<details>
+<summary>从源码编译（支持预置默认中继地址）与运行测试套件</summary>
+
+### 构建单文件二进制
 
 ```powershell
-# Windows（生成 dist/clipdrop-windows-amd64.exe，无黑框 GUI 模式）
+# Windows（生成 dist/clipdrop-windows-amd64.exe）
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1
-# 或注入默认中继地址：
+# 可选：构建时预置默认中继地址
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -RelayURL "https://your-worker.workers.dev"
 ```
 
 ```bash
-# Linux（纯 Go 零 CGO，可在任意系统交叉编译，无需 GTK 依赖）
+# Linux（纯 Go 零 CGO，支持跨平台编译）
 bash scripts/build-linux.sh
-# 或注入默认中继地址：
+# 可选：构建时预置默认中继地址
 RELAY_URL="https://your-worker.workers.dev" bash scripts/build-linux.sh
 ```
 
-### 运行测试套件
+### 运行测试
 
 ```powershell
-# 1. M0 跨端加密与文件名清洗共享向量（Node Web Crypto + Go stdlib）
+# 1. 跨端加解密与文件名清洗向量（Node Web Crypto + Go stdlib）
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\verify-vectors.ps1
 
-# 2. M1 中继 Durable Object 单元测试（含双向防回环与 CORS 白名单）
-node --test relay/worker/test/room-do.test.mjs
+# 2. Relay Durable Object 单元测试（含 PWA 鉴权、文件握手与防回环）
+cd relay\worker; npm test
 
-# 3. Go 桌面端单元测试（WS 分片帧、传输安全上限、WebUI 鉴权与邀请码互绑）
-cd desktop && go test -v ./...
-
-# 4. 本地端到端联调（使用 --no-clipboard，不污染真实剪贴板）
-node scripts/test-e2e.mjs
+# 3. Go 桌面端单元测试（两阶段握手、传输安全上限、WebUI 鉴权等）
+cd desktop; go test -v ./...
 ```
 
----
+</details>
 
-## 安全与隐私说明
-
-- **零知识中继**：中继服务端仅存储 `SHA-256(pcAuthToken)` 用于鉴权，不落盘、不缓存任何明文或密文消息；设备离线时直接返回 `409 DEVICE_OFFLINE`。
-- **本地控制面板隔离**：桌面内嵌 WebUI 仅监听 `127.0.0.1` 随机端口，强制校验 `Host`、`Origin` 与 `HttpOnly; SameSite=Strict` 会话 Cookie，防范跨站请求与 DNS Rebinding。
-- **密钥隔离**：手机端 PWA 将房间密钥以不可导出 `CryptoKey`（`extractable: false`）持久化至 IndexedDB，离线队列文本亦经该密钥加密存储。
-
-更多架构细节见 [docs/跨端快投-设计说明书.md](docs/跨端快投-设计说明书.md) 与 [docs/实施计划方案.md](docs/实施计划方案.md)。
+更多架构设计见 [设计说明书](docs/跨端快投-设计说明书.md) 与 [实施计划方案](docs/实施计划方案.md)。

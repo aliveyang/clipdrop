@@ -102,6 +102,20 @@ export function decodeUtf8(bytes) {
   return dec.decode(bytes);
 }
 
+export function decodeBinaryWsFrame(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.byteLength < 4 + 16) {
+    throw new Error("INVALID_ENVELOPE");
+  }
+  const metaLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, false);
+  if (metaLen === 0 || 4 + metaLen > bytes.byteLength) {
+    throw new Error("INVALID_ENVELOPE");
+  }
+  const meta = JSON.parse(dec.decode(bytes.subarray(4, 4 + metaLen)));
+  const ciphertext = bytes.subarray(4 + metaLen);
+  return { meta, ciphertext };
+}
+
 export function parsePairingUrl(rawUrl) {
   let u;
   try {
@@ -110,9 +124,14 @@ export function parsePairingUrl(rawUrl) {
     return null;
   }
   const m = u.pathname.match(/\/r\/([A-Za-z0-9_-]{16,64})\/?$/);
-  const keyBase64url = u.hash.startsWith("#") ? u.hash.slice(1) : "";
-  if (!m || !/^[A-Za-z0-9_-]{43}$/.test(keyBase64url)) {
+  const hash = u.hash.startsWith("#") ? u.hash.slice(1) : "";
+  const parts = hash.split(".");
+  if (!m || parts.length !== 2) {
     return null;
   }
-  return { roomId: m[1], keyBase64url, origin: u.origin };
+  const [keyBase64url, pwaAuthToken] = parts;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(keyBase64url) || !/^[A-Za-z0-9_-]{16,128}$/.test(pwaAuthToken)) {
+    return null;
+  }
+  return { roomId: m[1], keyBase64url, pwaAuthToken, origin: u.origin };
 }

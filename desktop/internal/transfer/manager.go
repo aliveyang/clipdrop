@@ -240,6 +240,21 @@ func (m *Manager) CleanupStaleParts(now time.Time) (int, error) {
 	return removed, nil
 }
 
+func (m *Manager) Abort(fileID string) bool {
+	m.mu.Lock()
+	tr, ok := m.active[fileID]
+	if ok {
+		delete(m.active, fileID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	_ = tr.file.Close()
+	_ = os.Remove(tr.partPath)
+	return true
+}
+
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

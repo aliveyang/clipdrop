@@ -10,6 +10,7 @@ import {
 } from "./protocol.mjs";
 
 const STORAGE_AUTH_HASH = "authHash";
+const STORAGE_PWA_AUTH_HASH = "pwaAuthHash";
 const STORAGE_REVOKED = "revoked";
 const STORAGE_LAST_ACTIVE = "lastActiveTs";
 
@@ -57,6 +58,10 @@ export class RoomDO {
     return (await this.ctx.storage.get(STORAGE_AUTH_HASH)) || null;
   }
 
+  async _getPwaAuthHash() {
+    return (await this.ctx.storage.get(STORAGE_PWA_AUTH_HASH)) || null;
+  }
+
   async _isRevoked() {
     return Boolean(await this.ctx.storage.get(STORAGE_REVOKED));
   }
@@ -67,6 +72,29 @@ export class RoomDO {
     if (!storedHash) return false;
     const candidateHash = await sha256Hex(rawToken);
     return constantTimeEqual(candidateHash, storedHash);
+  }
+
+  async _verifyPwaToken(rawToken) {
+    if (!rawToken || typeof rawToken !== "string" || rawToken.length < 16) return false;
+    const storedHash = await this._getPwaAuthHash();
+    if (!storedHash) return false;
+    const candidateHash = await sha256Hex(rawToken);
+    return constantTimeEqual(candidateHash, storedHash);
+  }
+
+  _extractPwaProtocolToken(request) {
+    const raw = request.headers.get("Sec-WebSocket-Protocol") || "";
+    const parts = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let hasBaseProto = false;
+    let token = "";
+    for (const p of parts) {
+      if (p === "clipdrop.v1") hasBaseProto = true;
+      else if (p.startsWith("auth.") && p.length >= 21) token = p.slice(5);
+    }
+    return { hasBaseProto, token };
   }
 
   _activeSockets() {
@@ -84,7 +112,10 @@ export class RoomDO {
       return this._handleRevoke(request);
     }
     if (request.method === "GET" && pathname === "/ws/pc") {
-      return this._handleWsUpgrade(request, url);
+      return this._handleWsUpgrade(request, url, "desktop");
+    }
+    if (request.method === "GET" && pathname === "/ws/pwa") {
+      return this._handleWsUpgrade(request, url, "pwa");
     }
     if (request.method === "POST" && pathname === "/api/send") {
       return this._handleSend(request);
@@ -93,7 +124,12 @@ export class RoomDO {
       const sockets = this._activeSockets();
       const devices = sockets.map((ws) => {
         const meta = ws.deserializeAttachment() || {};
-        return { deviceId: meta.deviceId || "unknown", name: meta.name || "Desktop", status: meta.status || "online" };
+        return {
+          deviceId: meta.deviceId || "unknown",
+          name: meta.name || (meta.kind === "pwa" ? "Phone" : "Desktop"),
+          kind: meta.kind || "desktop",
+          status: meta.status || "online"
+        };
       });
       return jsonResponse({ ok: true, onlineCount: devices.length, devices });
     }
@@ -121,15 +157,26 @@ export class RoomDO {
 
     const existingHash = await this._getAuthHash();
     const tokenHash = await sha256Hex(token);
+    const rawPwaToken = typeof body.pwaAuthToken === "string" ? body.pwaAuthToken : "";
+    const pwaTokenHash = rawPwaToken.length >= 16 ? await sha256Hex(rawPwaToken) : null;
     if (existingHash) {
       if (!constantTimeEqual(tokenHash, existingHash)) {
         return errorResponse("UNAUTHORIZED", 403, "Room already registered with a different token");
+      }
+      if (pwaTokenHash) {
+        const existingPwaHash = await this._getPwaAuthHash();
+        if (!existingPwaHash) {
+          await this.ctx.storage.put(STORAGE_PWA_AUTH_HASH, pwaTokenHash);
+        }
       }
       await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
       return jsonResponse({ ok: true, roomId: body.roomId, registered: false, reused: true });
     }
 
     await this.ctx.storage.put(STORAGE_AUTH_HASH, tokenHash);
+    if (pwaTokenHash) {
+      await this.ctx.storage.put(STORAGE_PWA_AUTH_HASH, pwaTokenHash);
+    }
     await this.ctx.storage.put(STORAGE_REVOKED, false);
     await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
     return jsonResponse({ ok: true, roomId: body.roomId, registered: true, reused: false }, 201);
@@ -164,7 +211,7 @@ export class RoomDO {
     return jsonResponse({ ok: true, revoked: true });
   }
 
-  async _handleWsUpgrade(request, url) {
+  async _handleWsUpgrade(request, url, kind = "desktop") {
     if (request.headers.get("Upgrade") !== "websocket") {
       return errorResponse("INVALID_ENVELOPE", 426, "Expected WebSocket upgrade");
     }
@@ -173,14 +220,24 @@ export class RoomDO {
     }
     const roomId = url.searchParams.get("roomId") || "";
     const deviceId = url.searchParams.get("deviceId") || "";
-    const name = (url.searchParams.get("name") || "Desktop").slice(0, 64);
+    const defaultName = kind === "pwa" ? "手机网页端" : "Desktop";
+    const name = (url.searchParams.get("name") || defaultName).slice(0, 64);
     if (!RE_ROOM_ID.test(roomId) || !RE_DEVICE_ID.test(deviceId)) {
       return errorResponse("INVALID_ENVELOPE", 400, "Invalid roomId or deviceId");
     }
 
-    const token = request.headers.get("X-PC-Auth-Token") || "";
-    if (!(await this._verifyToken(token))) {
-      return errorResponse("UNAUTHORIZED", 403, "Invalid X-PC-Auth-Token");
+    let responseHeaders;
+    if (kind === "pwa") {
+      const { hasBaseProto, token } = this._extractPwaProtocolToken(request);
+      if (!hasBaseProto || !(await this._verifyPwaToken(token))) {
+        return errorResponse("UNAUTHORIZED", 403, "Invalid PWA WebSocket auth token");
+      }
+      responseHeaders = { "Sec-WebSocket-Protocol": "clipdrop.v1" };
+    } else {
+      const token = request.headers.get("X-PC-Auth-Token") || "";
+      if (!(await this._verifyToken(token))) {
+        return errorResponse("UNAUTHORIZED", 403, "Invalid X-PC-Auth-Token");
+      }
     }
 
     const maxDevices = this._num("MAX_DEVICES_PER_ROOM", 10);
@@ -205,11 +262,12 @@ export class RoomDO {
       roomId,
       deviceId,
       name,
+      kind,
       status: "online",
       connectedAt: Date.now()
     });
     await this.ctx.storage.put(STORAGE_LAST_ACTIVE, Date.now());
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: client, headers: responseHeaders });
   }
 
   async _handleSend(request) {
@@ -273,7 +331,7 @@ export class RoomDO {
       }
       const err = validateJsonEnvelope(env);
       if (err) return errorResponse("INVALID_ENVELOPE", 400, err);
-      if (!["text", "file-meta", "file-chunk"].includes(env.type)) {
+      if (!["text", "file-offer", "file-accept", "file-cancel", "file-meta", "file-chunk"].includes(env.type)) {
         return errorResponse("INVALID_ENVELOPE", 400, "Only data envelopes are allowed on /api/send");
       }
 
@@ -401,6 +459,28 @@ export class RoomDO {
         entry.pending.delete(deviceId);
         entry.results.push({ deviceId, status: "offline", code: "DEVICE_OFFLINE" });
         if (entry.pending.size === 0) entry.resolve();
+      }
+    }
+    // Notify remaining peers if this device is no longer connected on any other socket
+    const stillConnected = this._activeSockets().some(
+      (other) => other !== ws && (other.deserializeAttachment() || {}).deviceId === deviceId
+    );
+    if (!stillConnected && meta.roomId) {
+      const offlineFrame = JSON.stringify({
+        v: 1,
+        type: "peer-offline",
+        roomId: meta.roomId,
+        msgId: `offline-${Date.now()}`,
+        deviceId,
+        ts: Date.now()
+      });
+      for (const other of this._activeSockets()) {
+        if (other === ws) continue;
+        try {
+          other.send(offlineFrame);
+        } catch {
+          // Ignore broken sockets
+        }
       }
     }
   }

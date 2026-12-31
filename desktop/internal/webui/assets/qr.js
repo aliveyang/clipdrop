@@ -173,10 +173,13 @@ export function generateQrMatrix(text) {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns (skip only the 3 corners occupied by finder patterns, NOT timing patterns)
   for (const r of spec.align) {
     for (const c of spec.align) {
-      if (reserved[r][c]) continue;
+      const inTopLeft = r <= 8 && c <= 8;
+      const inTopRight = r <= 8 && c >= size - 8;
+      const inBottomLeft = r >= size - 8 && c <= 8;
+      if (inTopLeft || inTopRight || inBottomLeft) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const on = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;

@@ -31,9 +31,10 @@ type Device struct {
 }
 
 type Pairing struct {
-	RoomID      string `json:"roomId"`
-	Key         string `json:"key"`
-	PCAuthToken string `json:"pcAuthToken"`
+	RoomID       string `json:"roomId"`
+	Key          string `json:"key"`
+	PCAuthToken  string `json:"pcAuthToken"`
+	PWAAuthToken string `json:"pwaAuthToken"`
 }
 
 type Transport struct {
@@ -116,6 +117,10 @@ func NewDefault(deviceName, relayURL, saveDir string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	pwaToken, err := randomB64URL(32) // 256-bit -> 43 chars
+	if err != nil {
+		return nil, err
+	}
 	devID, err := randomB64URL(12)
 	if err != nil {
 		return nil, err
@@ -123,7 +128,7 @@ func NewDefault(deviceName, relayURL, saveDir string) (*Config, error) {
 	return &Config{
 		Version: 1,
 		Device:  Device{DeviceID: "dev-" + devID, Name: deviceName},
-		Pairing: Pairing{RoomID: roomID, Key: key, PCAuthToken: authToken},
+		Pairing: Pairing{RoomID: roomID, Key: key, PCAuthToken: authToken, PWAAuthToken: pwaToken},
 		Transport: Transport{
 			Mode:            "relay_only",
 			RelayMode:       "default",
@@ -158,6 +163,12 @@ func LoadOrCreate(cfgPath, deviceName, relayURL, saveDir string) (*Config, bool,
 		}
 		if cfg.Receive.FileAction == "" {
 			cfg.Receive.FileAction = "clipboard_file"
+		}
+		if cfg.Pairing.PWAAuthToken == "" {
+			if tok, genErr := randomB64URL(32); genErr == nil {
+				cfg.Pairing.PWAAuthToken = tok
+				_ = Save(cfgPath, &cfg)
+			}
 		}
 		if relayURL != "" {
 			cfg.Transport.CustomRelayURL = strings.TrimRight(relayURL, "/")
@@ -211,17 +222,18 @@ func (c *Config) KeyBytes() ([]byte, error) {
 	return key, nil
 }
 
-// PairingURL returns the URL containing #<K>. Callers must never log this value.
+// PairingURL returns the URL containing #<K>.<pwaAuthToken>. Callers must never log this value.
 func (c *Config) PairingURL() string {
-	return fmt.Sprintf("%s/r/%s#%s", c.ActiveRelayURL(), c.Pairing.RoomID, c.Pairing.Key)
+	return fmt.Sprintf("%s/r/%s#%s.%s", c.ActiveRelayURL(), c.Pairing.RoomID, c.Pairing.Key, c.Pairing.PWAAuthToken)
 }
 
 type DesktopInvite struct {
-	Version     int    `json:"v"`
-	RoomID      string `json:"roomId"`
-	Key         string `json:"key"`
-	PCAuthToken string `json:"pcAuthToken"`
-	RelayURL    string `json:"relayUrl"`
+	Version      int    `json:"v"`
+	RoomID       string `json:"roomId"`
+	Key          string `json:"key"`
+	PCAuthToken  string `json:"pcAuthToken"`
+	PWAAuthToken string `json:"pwaAuthToken,omitempty"`
+	RelayURL     string `json:"relayUrl"`
 }
 
 const desktopInvitePrefix = "clipdrop-pc://"
@@ -230,11 +242,12 @@ const desktopInvitePrefix = "clipdrop-pc://"
 // Unlike PairingURL (for phones), this includes pcAuthToken and must never be shared publicly.
 func (c *Config) DesktopInviteCode() (string, error) {
 	inv := DesktopInvite{
-		Version:     1,
-		RoomID:      c.Pairing.RoomID,
-		Key:         c.Pairing.Key,
-		PCAuthToken: c.Pairing.PCAuthToken,
-		RelayURL:    c.ActiveRelayURL(),
+		Version:      1,
+		RoomID:       c.Pairing.RoomID,
+		Key:          c.Pairing.Key,
+		PCAuthToken:  c.Pairing.PCAuthToken,
+		PWAAuthToken: c.Pairing.PWAAuthToken,
+		RelayURL:     c.ActiveRelayURL(),
 	}
 	raw, err := json.Marshal(inv)
 	if err != nil {
@@ -268,6 +281,9 @@ func (c *Config) ApplyDesktopInviteCode(code string) error {
 	c.Pairing.RoomID = inv.RoomID
 	c.Pairing.Key = inv.Key
 	c.Pairing.PCAuthToken = inv.PCAuthToken
+	if len(inv.PWAAuthToken) >= 16 {
+		c.Pairing.PWAAuthToken = inv.PWAAuthToken
+	}
 	if strings.HasPrefix(inv.RelayURL, "http://") || strings.HasPrefix(inv.RelayURL, "https://") {
 		c.Transport.CustomRelayURL = strings.TrimRight(inv.RelayURL, "/")
 		c.Transport.RelayMode = "custom"
@@ -289,8 +305,13 @@ func (c *Config) RotateRoom() error {
 	if err != nil {
 		return err
 	}
+	pwaToken, err := randomB64URL(32)
+	if err != nil {
+		return err
+	}
 	c.Pairing.RoomID = roomID
 	c.Pairing.Key = key
 	c.Pairing.PCAuthToken = authToken
+	c.Pairing.PWAAuthToken = pwaToken
 	return nil
 }

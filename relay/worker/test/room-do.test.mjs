@@ -300,3 +300,116 @@ test("RoomDO excludes senderDeviceId to prevent loopback and supports targetDevi
   );
   assert.equal(miss.status, 409);
 });
+
+test("RoomDO enforces PWA token on /ws/pwa, forwards file-offer/accept/cancel, and broadcasts peer-offline", async () => {
+  const roomId = "AbCdEfGhIjKlMnOpQrStUv";
+  const pcToken = "pc_secret_token_0123456789abcdef0123456789a";
+  const pwaToken = "pwa_secret_token_9876543210fedcba9876543210";
+  const wrongPwaToken = "pwa_wrong__token_9876543210fedcba9876543210";
+  const { ctx, room } = makeRoomDO();
+
+  // Register room with both pcAuthToken and pwaAuthToken
+  const reg = await room.fetch(
+    new Request("https://relay.test/api/room/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": pcToken },
+      body: JSON.stringify({ roomId, deviceId: "dev-win-0001", name: "Windows", pwaAuthToken: pwaToken })
+    })
+  );
+  assert.equal(reg.status, 201);
+  assert.ok(await ctx.storage.get("pwaAuthHash"), "pwaAuthHash must be persisted");
+  assert.notEqual(await ctx.storage.get("pwaAuthHash"), pwaToken, "must store hash not raw pwaToken");
+
+  // PWA token cannot revoke room
+  const pwaRevoke = await room.fetch(
+    new Request("https://relay.test/api/room/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": pwaToken },
+      body: JSON.stringify({ roomId })
+    })
+  );
+  assert.equal(pwaRevoke.status, 403);
+
+  // /ws/pwa rejects missing or wrong Sec-WebSocket-Protocol auth token
+  const badPwaWs = await room.fetch(
+    new Request(`https://relay.test/ws/pwa?roomId=${roomId}&deviceId=pwa-phone-001`, {
+      method: "GET",
+      headers: {
+        Upgrade: "websocket",
+        "Sec-WebSocket-Protocol": `clipdrop.v1, auth.${wrongPwaToken}`
+      }
+    })
+  );
+  assert.equal(badPwaWs.status, 403);
+
+  // Simulate desktop + pwa connected sockets
+  const wsWin = new MockSocket();
+  ctx.acceptWebSocket(wsWin);
+  wsWin.serializeAttachment({ roomId, deviceId: "dev-win-0001", name: "Windows", kind: "desktop", status: "online" });
+
+  const wsPwa = new MockSocket();
+  ctx.acceptWebSocket(wsPwa);
+  wsPwa.serializeAttachment({ roomId, deviceId: "pwa-phone-001", name: "iPhone", kind: "pwa", status: "online" });
+
+  // Verify room status includes kind
+  const stRes = await room.fetch(new Request(`https://relay.test/api/room/status?roomId=${roomId}`));
+  const stJson = await stRes.json();
+  assert.equal(stJson.onlineCount, 2);
+  assert.equal(stJson.devices.find((d) => d.deviceId === "pwa-phone-001").kind, "pwa");
+
+  // Forward file-offer from desktop -> pwa
+  const offerP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        v: 1,
+        type: "file-offer",
+        roomId,
+        msgId: "offer-msg-0001",
+        fileId: "file-offer-0001",
+        deviceId: "dev-win-0001",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsPwa.sent.length, 1);
+  assert.equal(wsWin.sent.length, 0);
+  await room.webSocketMessage(wsPwa, JSON.stringify({ v: 1, type: "ack", msgId: "offer-msg-0001", status: "ok" }));
+  assert.equal((await (await offerP).json()).delivered, 1);
+
+  // Forward file-accept from pwa -> desktop
+  const accP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        v: 1,
+        type: "file-accept",
+        roomId,
+        msgId: "accept-msg-0001",
+        fileId: "file-offer-0001",
+        deviceId: "pwa-phone-001",
+        targetDeviceId: "dev-win-0001",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(wsWin.sent.length, 1);
+  await room.webSocketMessage(wsWin, JSON.stringify({ v: 1, type: "ack", msgId: "accept-msg-0001", status: "ok" }));
+  assert.equal((await (await accP).json()).delivered, 1);
+
+  // When desktop disconnects, remaining peer receives peer-offline control frame
+  wsWin.closed = true;
+  await room.webSocketClose(wsWin);
+  assert.equal(wsPwa.sent.length, 2);
+  const offlineMsg = JSON.parse(wsPwa.sent[1]);
+  assert.equal(offlineMsg.type, "peer-offline");
+  assert.equal(offlineMsg.deviceId, "dev-win-0001");
+});

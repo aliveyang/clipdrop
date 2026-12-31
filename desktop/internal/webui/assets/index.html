@@ -19,6 +19,11 @@
         <button id="openDirBtn" class="icon-btn" title="打开接收文件夹">📂</button>
       </header>
 
+      <section id="incomingOffersCard" class="card offer-card hidden">
+        <h2>📥 待接收文件</h2>
+        <ul id="incomingOffersList" class="list"></ul>
+      </section>
+
       <nav class="tabs" role="tablist">
         <button class="tab active" data-tab="send">快投</button>
         <button class="tab" data-tab="pair">配对与设备</button>
@@ -48,10 +53,15 @@
         <div id="dropZone" class="dropzone">
           <input id="filePicker" type="file" hidden />
           <div class="drop-title">拖拽文件到这里，或点击选择</div>
-          <div class="drop-sub">端到端加密直传至同房间在线电脑（Windows ↔ Linux 互通）</div>
+          <div class="drop-sub">先发轻量通知，对方点击「接收」后才开始加密传输（5 分钟有效）</div>
         </div>
 
         <p id="sendFeedback" class="feedback"></p>
+
+        <div id="outgoingOffersCard" class="card offer-card hidden" style="margin-top: 12px;">
+          <h2>📤 正在分享的文件</h2>
+          <ul id="outgoingOffersList" class="list"></ul>
+        </div>
       </section>
 
       <!-- Tab 2: Pairing & Devices -->

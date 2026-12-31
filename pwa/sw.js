@@ -1,4 +1,4 @@
-const CACHE_NAME = "clipdrop-static-v2";
+const CACHE_NAME = "clipdrop-static-v4";
 const STATIC_ASSETS = ["/", "/index.html", "/styles.css", "/app.js", "/crypto.js", "/storage.js", "/manifest.json", "/icons/icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -28,17 +28,16 @@ self.addEventListener("fetch", (event) => {
     );
     return;
   }
+  // Network-first for static assets so PWA protocol upgrades take effect immediately without stale cache
   event.respondWith(
-    caches.match(event.request).then(
-      (cached) =>
-        cached ||
-        fetch(event.request).then((res) => {
-          if (res.ok && event.request.method === "GET") {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
-          }
-          return res;
-        })
-    )
+    fetch(event.request)
+      .then((res) => {
+        if (res.ok && event.request.method === "GET") {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

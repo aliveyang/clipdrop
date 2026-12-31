@@ -74,6 +74,31 @@ type PlaintextFileMeta struct {
 	CreatedTs   int64  `json:"createdTs"`
 }
 
+type PlaintextFileOffer struct {
+	FileID         string `json:"fileId"`
+	Name           string `json:"name"`
+	Mime           string `json:"mime"`
+	Size           int64  `json:"size"`
+	ChunkSize      int    `json:"chunkSize"`
+	TotalChunks    int    `json:"totalChunks"`
+	SHA256         string `json:"sha256"`
+	SenderDeviceID string `json:"senderDeviceId"`
+	SenderName     string `json:"senderName"`
+	CreatedTs      int64  `json:"createdTs"`
+	ExpiresAt      int64  `json:"expiresAt"`
+}
+
+type PlaintextFileAccept struct {
+	FileID           string `json:"fileId"`
+	ReceiverDeviceID string `json:"receiverDeviceId"`
+	ReceiverName     string `json:"receiverName"`
+}
+
+type PlaintextFileCancel struct {
+	FileID string `json:"fileId"`
+	Reason string `json:"reason,omitempty"`
+}
+
 func MakeAAD(roomID, msgType, msgID, fileID string, chunkIndex int, ts int64) string {
 	if fileID == "" {
 		fileID = "-"
@@ -88,7 +113,7 @@ func ValidateEnvelope(e *Envelope) error {
 	if !reRoomID.MatchString(e.RoomID) || !reMsgID.MatchString(e.MsgID) || e.Ts < 0 {
 		return ErrInvalidEnvelope
 	}
-	if e.Type == "file-meta" || e.Type == "file-chunk" {
+	if e.Type == "file-offer" || e.Type == "file-accept" || e.Type == "file-cancel" || e.Type == "file-meta" || e.Type == "file-chunk" {
 		if !reFileID.MatchString(e.FileID) {
 			return ErrInvalidEnvelope
 		}

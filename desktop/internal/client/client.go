@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ const (
 	pingInterval   = 25 * time.Second
 	readTimeout    = 75 * time.Second
 	maxUploadBytes = 200 * 1024 * 1024
+	offerTTL       = 5 * time.Minute
 )
 
 type HistoryItem struct {
@@ -49,13 +51,56 @@ type HistoryItem struct {
 type PeerDevice struct {
 	DeviceID string `json:"deviceId"`
 	Name     string `json:"name"`
+	Kind     string `json:"kind,omitempty"`
 	Status   string `json:"status"`
+}
+
+type IncomingOffer struct {
+	FileID         string `json:"fileId"`
+	Name           string `json:"name"`
+	Mime           string `json:"mime"`
+	Size           int64  `json:"size"`
+	ChunkSize      int    `json:"chunkSize"`
+	TotalChunks    int    `json:"totalChunks"`
+	SHA256         string `json:"sha256"`
+	SenderDeviceID string `json:"senderDeviceId"`
+	SenderName     string `json:"senderName"`
+	CreatedTs      int64  `json:"createdTs"`
+	ExpiresAt      int64  `json:"expiresAt"`
+	Status         string `json:"status"` // pending, receiving, done, expired, cancelled
+	ReceivedChunks int    `json:"receivedChunks"`
+	FilePath       string `json:"filePath,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+type OutgoingOffer struct {
+	FileID          string `json:"fileId"`
+	Name            string `json:"name"`
+	Size            int64  `json:"size"`
+	TargetDeviceID  string `json:"targetDeviceId,omitempty"`
+	CreatedTs       int64  `json:"createdTs"`
+	ExpiresAt       int64  `json:"expiresAt"`
+	Status          string `json:"status"` // active, expired, cancelled
+	ActiveTransfers int    `json:"activeTransfers"`
+	CompletedCount  int    `json:"completedCount"`
+}
+
+type outgoingOfferState struct {
+	meta            protocol.PlaintextFileOffer
+	filePath        string
+	ownedTempDir    string
+	targetDeviceID  string
+	cancelled       bool
+	activeTransfers int
+	completedCount  int
+	cancelFuncs     map[string]context.CancelFunc
 }
 
 type SendResult struct {
 	MsgID        string `json:"msgId"`
 	Delivered    int    `json:"delivered"`
 	TotalTargets int    `json:"totalTargets"`
+	FileID       string `json:"fileId,omitempty"`
 }
 
 type Client struct {
@@ -66,17 +111,21 @@ type Client struct {
 	replay  *protocol.ReplayGuard
 	httpCli *http.Client
 
-	mu        sync.RWMutex
-	activeWS  *WSConn
-	reconnect chan struct{}
-	status    string
-	dnd       bool
-	lockBuf   []string
-	history   []HistoryItem
+	mu             sync.RWMutex
+	activeWS       *WSConn
+	reconnect      chan struct{}
+	status         string
+	dnd            bool
+	lockBuf        []string
+	history        []HistoryItem
+	incomingOffers map[string]*IncomingOffer
+	outgoingOffers map[string]*outgoingOfferState
+	acceptedFiles  map[string]bool
 
-	OnText   func(text string, createdTs int64)
-	OnFile   func(path string, meta protocol.PlaintextFileMeta)
-	OnStatus func(status string)
+	OnText      func(text string, createdTs int64)
+	OnFile      func(path string, meta protocol.PlaintextFileMeta)
+	OnFileOffer func(offer IncomingOffer)
+	OnStatus    func(status string)
 }
 
 func New(cfg *config.Config, clip clipboard.Writer, xfer *transfer.Manager) (*Client, error) {
@@ -85,15 +134,18 @@ func New(cfg *config.Config, clip clipboard.Writer, xfer *transfer.Manager) (*Cl
 		return nil, err
 	}
 	c := &Client{
-		cfg:       cfg,
-		key:       key,
-		clip:      clip,
-		xfer:      xfer,
-		replay:    protocol.NewReplayGuard(protocol.MaxReplaySkew),
-		httpCli:   &http.Client{Timeout: 20 * time.Second},
-		reconnect: make(chan struct{}, 1),
-		status:    "connecting",
-		dnd:       cfg.Startup.DndPaused,
+		cfg:            cfg,
+		key:            key,
+		clip:           clip,
+		xfer:           xfer,
+		replay:         protocol.NewReplayGuard(protocol.MaxReplaySkew),
+		httpCli:        &http.Client{Timeout: 20 * time.Second},
+		reconnect:      make(chan struct{}, 1),
+		status:         "connecting",
+		dnd:            cfg.Startup.DndPaused,
+		incomingOffers: make(map[string]*IncomingOffer),
+		outgoingOffers: make(map[string]*outgoingOfferState),
+		acceptedFiles:  make(map[string]bool),
 	}
 	clip.SetLockCallback(func(locked bool) {
 		if locked {
@@ -210,7 +262,7 @@ func (c *Client) ReloadConfig(cfg *config.Config) error {
 	return c.ApplyConfig(cfg, true)
 }
 
-func (c *Client) snapshotAuth() (relayURL, roomID, deviceID, deviceName, token string, key []byte) {
+func (c *Client) snapshotAuth() (relayURL, roomID, deviceID, deviceName, token, pwaToken string, key []byte) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.cfg.ActiveRelayURL(),
@@ -218,15 +270,17 @@ func (c *Client) snapshotAuth() (relayURL, roomID, deviceID, deviceName, token s
 		c.cfg.Device.DeviceID,
 		c.cfg.Device.Name,
 		c.cfg.Pairing.PCAuthToken,
+		c.cfg.Pairing.PWAAuthToken,
 		append([]byte(nil), c.key...)
 }
 
 func (c *Client) RegisterRoom(ctx context.Context) error {
-	relayURL, roomID, deviceID, deviceName, token, _ := c.snapshotAuth()
+	relayURL, roomID, deviceID, deviceName, token, pwaToken, _ := c.snapshotAuth()
 	payload := map[string]string{
-		"roomId":   roomID,
-		"deviceId": deviceID,
-		"name":     deviceName,
+		"roomId":       roomID,
+		"deviceId":     deviceID,
+		"name":         deviceName,
+		"pwaAuthToken": pwaToken,
 	}
 	raw, _ := json.Marshal(payload)
 	endpoint := relayURL + "/api/room/register"
@@ -252,7 +306,7 @@ func (c *Client) RegisterRoom(ctx context.Context) error {
 }
 
 func (c *Client) RevokeRoom(ctx context.Context) error {
-	relayURL, roomID, _, _, token, _ := c.snapshotAuth()
+	relayURL, roomID, _, _, token, _, _ := c.snapshotAuth()
 	raw, _ := json.Marshal(map[string]string{"roomId": roomID})
 	endpoint := relayURL + "/api/room/revoke"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
@@ -276,7 +330,7 @@ func (c *Client) RevokeRoom(ctx context.Context) error {
 }
 
 func (c *Client) FetchRoomStatus(ctx context.Context) ([]PeerDevice, error) {
-	relayURL, roomID, _, _, _, _ := c.snapshotAuth()
+	relayURL, roomID, _, _, _, _, _ := c.snapshotAuth()
 	endpoint := fmt.Sprintf("%s/api/room/status?roomId=%s", relayURL, url.QueryEscape(roomID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -321,7 +375,7 @@ func (c *Client) SendText(ctx context.Context, text string, targetDeviceID strin
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("发送内容不能为空")
 	}
-	relayURL, roomID, deviceID, _, _, key := c.snapshotAuth()
+	relayURL, roomID, deviceID, _, _, _, key := c.snapshotAuth()
 	msgID := randomID(12)
 	ts := time.Now().UnixMilli()
 
@@ -374,34 +428,53 @@ func (c *Client) SendClipboard(ctx context.Context, targetDeviceID string) (*Sen
 	return c.SendText(ctx, txt, targetDeviceID)
 }
 
-// SendFile encrypts and uploads a local file in chunks to other online devices in the room.
-func (c *Client) SendFile(ctx context.Context, filePath string, targetDeviceID string) (*SendResult, error) {
+// OfferFile computes SHA-256 and broadcasts an encrypted file-offer envelope to peers.
+// Actual file bytes are only streamed after a peer sends file-accept.
+// If ownedTempDir is non-empty, its lifecycle is managed by Client and deleted once the offer
+// expires/cancels and all active transfers finish.
+func (c *Client) OfferFile(ctx context.Context, filePath string, targetDeviceID string, ownedTempDir string) (*SendResult, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
 		return nil, err
 	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
 		return nil, err
 	}
 	if info.IsDir() {
+		_ = f.Close()
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
 		return nil, errors.New("暂不支持直接发送文件夹")
 	}
 	if info.Size() > maxUploadBytes {
+		_ = f.Close()
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
 		return nil, fmt.Errorf("文件超过上限 (%d MiB)", maxUploadBytes/(1024*1024))
 	}
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
+		_ = f.Close()
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
 		return nil, err
 	}
+	_ = f.Close()
 	fullSHA := hex.EncodeToString(h.Sum(nil))
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
 
-	relayURL, roomID, deviceID, _, _, key := c.snapshotAuth()
+	relayURL, roomID, deviceID, deviceName, _, _, key := c.snapshotAuth()
 	fileID := randomID(12)
 	chunkSize := chooseChunkSize(info.Size())
 	totalChunks := 1
@@ -413,26 +486,332 @@ func (c *Client) SendFile(ctx context.Context, filePath string, targetDeviceID s
 		mimeType = "application/octet-stream"
 	}
 
-	// 1. Send encrypted file-meta
+	nowMs := time.Now().UnixMilli()
+	expiresAt := nowMs + int64(offerTTL/time.Millisecond)
+	offer := protocol.PlaintextFileOffer{
+		FileID:         fileID,
+		Name:           info.Name(),
+		Mime:           mimeType,
+		Size:           info.Size(),
+		ChunkSize:      chunkSize,
+		TotalChunks:    totalChunks,
+		SHA256:         fullSHA,
+		SenderDeviceID: deviceID,
+		SenderName:     deviceName,
+		CreatedTs:      nowMs,
+		ExpiresAt:      expiresAt,
+	}
+
+	st := &outgoingOfferState{
+		meta:           offer,
+		filePath:       filePath,
+		ownedTempDir:   ownedTempDir,
+		targetDeviceID: targetDeviceID,
+		cancelFuncs:    make(map[string]context.CancelFunc),
+	}
+	c.mu.Lock()
+	c.outgoingOffers[fileID] = st
+	c.mu.Unlock()
+
+	msgID := randomID(12)
+	ptBytes, err := json.Marshal(offer)
+	if err != nil {
+		c.removeOutgoingAndCleanup(fileID)
+		return nil, err
+	}
+	aad := protocol.MakeAAD(roomID, "file-offer", msgID, fileID, 0, nowMs)
+	iv, ct, err := protocol.EncryptGCM(key, ptBytes, aad)
+	if err != nil {
+		c.removeOutgoingAndCleanup(fileID)
+		return nil, err
+	}
+	env := protocol.Envelope{
+		V:              protocol.Version,
+		Type:           "file-offer",
+		RoomID:         roomID,
+		MsgID:          msgID,
+		Ts:             nowMs,
+		DeviceID:       deviceID,
+		TargetDeviceID: targetDeviceID,
+		FileID:         fileID,
+		IV:             base64.RawURLEncoding.EncodeToString(iv),
+		Ciphertext:     base64.RawURLEncoding.EncodeToString(ct),
+	}
+	res, err := c.postJSONEnvelope(ctx, relayURL, env)
+	if err != nil {
+		c.removeOutgoingAndCleanup(fileID)
+		return nil, err
+	}
+	res.FileID = fileID
+	c.recordHistory(HistoryItem{
+		ID:        fileID,
+		Direction: "out",
+		Kind:      "file",
+		Preview:   fmt.Sprintf("已发出文件通知：%s", info.Name()),
+		FilePath:  filePath,
+		FileName:  info.Name(),
+		Timestamp: nowMs,
+	})
+	return res, nil
+}
+
+func (c *Client) removeOutgoingAndCleanup(fileID string) {
+	c.mu.Lock()
+	st := c.outgoingOffers[fileID]
+	delete(c.outgoingOffers, fileID)
+	var dirToRemove string
+	if st != nil && st.ownedTempDir != "" {
+		dirToRemove = st.ownedTempDir
+		st.ownedTempDir = ""
+	}
+	c.mu.Unlock()
+	if dirToRemove != "" {
+		_ = os.RemoveAll(dirToRemove)
+	}
+}
+
+func (c *Client) CancelOutgoingOffer(ctx context.Context, fileID string) error {
+	c.mu.Lock()
+	st, ok := c.outgoingOffers[fileID]
+	if !ok {
+		c.mu.Unlock()
+		return errors.New("未找到该分享任务")
+	}
+	st.cancelled = true
+	cancels := make([]context.CancelFunc, 0, len(st.cancelFuncs))
+	for _, fn := range st.cancelFuncs {
+		cancels = append(cancels, fn)
+	}
+	st.cancelFuncs = make(map[string]context.CancelFunc)
+	var dirToRemove string
+	if st.activeTransfers == 0 && st.ownedTempDir != "" {
+		dirToRemove = st.ownedTempDir
+		st.ownedTempDir = ""
+	}
+	c.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	if dirToRemove != "" {
+		_ = os.RemoveAll(dirToRemove)
+	}
+
+	// Best-effort broadcast file-cancel to peers
+	relayURL, roomID, deviceID, _, _, _, key := c.snapshotAuth()
+	msgID := randomID(12)
+	ts := time.Now().UnixMilli()
+	pt, _ := json.Marshal(protocol.PlaintextFileCancel{FileID: fileID, Reason: "cancelled"})
+	aad := protocol.MakeAAD(roomID, "file-cancel", msgID, fileID, 0, ts)
+	if iv, ct, err := protocol.EncryptGCM(key, pt, aad); err == nil {
+		env := protocol.Envelope{
+			V:              protocol.Version,
+			Type:           "file-cancel",
+			RoomID:         roomID,
+			MsgID:          msgID,
+			Ts:             ts,
+			DeviceID:       deviceID,
+			TargetDeviceID: st.targetDeviceID,
+			FileID:         fileID,
+			IV:             base64.RawURLEncoding.EncodeToString(iv),
+			Ciphertext:     base64.RawURLEncoding.EncodeToString(ct),
+		}
+		_, _ = c.postJSONEnvelope(ctx, relayURL, env)
+	}
+	return nil
+}
+
+func (c *Client) IncomingOffers() []IncomingOffer {
+	nowMs := time.Now().UnixMilli()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]IncomingOffer, 0, len(c.incomingOffers))
+	for _, o := range c.incomingOffers {
+		if o.Status == "pending" && nowMs > o.ExpiresAt {
+			o.Status = "expired"
+		}
+		out = append(out, *o)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedTs > out[j].CreatedTs })
+	return out
+}
+
+func (c *Client) OutgoingOffers() []OutgoingOffer {
+	nowMs := time.Now().UnixMilli()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]OutgoingOffer, 0, len(c.outgoingOffers))
+	for _, st := range c.outgoingOffers {
+		status := "active"
+		if st.cancelled {
+			status = "cancelled"
+		} else if nowMs > st.meta.ExpiresAt {
+			status = "expired"
+		}
+		out = append(out, OutgoingOffer{
+			FileID:          st.meta.FileID,
+			Name:            st.meta.Name,
+			Size:            st.meta.Size,
+			TargetDeviceID:  st.targetDeviceID,
+			CreatedTs:       st.meta.CreatedTs,
+			ExpiresAt:       st.meta.ExpiresAt,
+			Status:          status,
+			ActiveTransfers: st.activeTransfers,
+			CompletedCount:  st.completedCount,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedTs > out[j].CreatedTs })
+	return out
+}
+
+func (c *Client) AcceptIncomingOffer(ctx context.Context, fileID string) error {
+	nowMs := time.Now().UnixMilli()
+	c.mu.Lock()
+	offer, ok := c.incomingOffers[fileID]
+	if !ok {
+		c.mu.Unlock()
+		return errors.New("未找到该待接收文件")
+	}
+	if offer.Status == "cancelled" {
+		c.mu.Unlock()
+		return errors.New("发送端已取消该文件分享")
+	}
+	if offer.Status == "receiving" {
+		c.mu.Unlock()
+		return errors.New("文件正在接收中")
+	}
+	if offer.Status == "done" {
+		c.mu.Unlock()
+		return errors.New("该文件已接收完成")
+	}
+	if nowMs > offer.ExpiresAt {
+		offer.Status = "expired"
+		c.mu.Unlock()
+		return errors.New("该文件分享已过期")
+	}
+	senderDeviceID := offer.SenderDeviceID
+	offer.Status = "receiving"
+	offer.ReceivedChunks = 0
+	offer.Error = ""
+	c.acceptedFiles[fileID] = true
+	c.mu.Unlock()
+
+	relayURL, roomID, deviceID, deviceName, _, _, key := c.snapshotAuth()
+	msgID := randomID(12)
+	ts := time.Now().UnixMilli()
+	pt, err := json.Marshal(protocol.PlaintextFileAccept{
+		FileID:           fileID,
+		ReceiverDeviceID: deviceID,
+		ReceiverName:     deviceName,
+	})
+	if err != nil {
+		c.rollbackAccept(fileID, err.Error())
+		return err
+	}
+	aad := protocol.MakeAAD(roomID, "file-accept", msgID, fileID, 0, ts)
+	iv, ct, err := protocol.EncryptGCM(key, pt, aad)
+	if err != nil {
+		c.rollbackAccept(fileID, err.Error())
+		return err
+	}
+	env := protocol.Envelope{
+		V:              protocol.Version,
+		Type:           "file-accept",
+		RoomID:         roomID,
+		MsgID:          msgID,
+		Ts:             ts,
+		DeviceID:       deviceID,
+		TargetDeviceID: senderDeviceID,
+		FileID:         fileID,
+		IV:             base64.RawURLEncoding.EncodeToString(iv),
+		Ciphertext:     base64.RawURLEncoding.EncodeToString(ct),
+	}
+	if _, err := c.postJSONEnvelope(ctx, relayURL, env); err != nil {
+		c.rollbackAccept(fileID, err.Error())
+		return err
+	}
+	return nil
+}
+
+func (c *Client) rollbackAccept(fileID, reason string) {
+	c.mu.Lock()
+	delete(c.acceptedFiles, fileID)
+	if offer, ok := c.incomingOffers[fileID]; ok && offer.Status == "receiving" {
+		offer.Status = "pending"
+		offer.Error = reason
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) DismissIncomingOffer(fileID string) {
+	c.mu.Lock()
+	delete(c.incomingOffers, fileID)
+	delete(c.acceptedFiles, fileID)
+	c.mu.Unlock()
+	c.xfer.Abort(fileID)
+}
+
+func (c *Client) streamOfferToPeer(st *outgoingOfferState, receiverDeviceID string, transferKey string, tCtx context.Context, cancel context.CancelFunc) {
+	c.mu.RLock()
+	filePath := st.filePath
+	meta := st.meta
+	c.mu.RUnlock()
+
+	defer func() {
+		cancel()
+		var dirToRemove string
+		c.mu.Lock()
+		delete(st.cancelFuncs, transferKey)
+		st.activeTransfers--
+		if (st.cancelled || time.Now().UnixMilli() > st.meta.ExpiresAt) && st.activeTransfers == 0 && st.ownedTempDir != "" {
+			dirToRemove = st.ownedTempDir
+			st.ownedTempDir = ""
+		}
+		c.mu.Unlock()
+		if dirToRemove != "" {
+			_ = os.RemoveAll(dirToRemove)
+		}
+	}()
+
+	err := c.streamFileBytes(tCtx, filePath, meta, receiverDeviceID)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("STREAM_OFFER_ERROR fileId=%s peer=%s: %v", meta.FileID, receiverDeviceID, err)
+		}
+		return
+	}
+	c.mu.Lock()
+	st.completedCount++
+	c.mu.Unlock()
+}
+
+func (c *Client) streamFileBytes(ctx context.Context, filePath string, meta protocol.PlaintextFileOffer, targetDeviceID string) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	relayURL, roomID, deviceID, _, _, _, key := c.snapshotAuth()
 	metaMsgID := randomID(12)
 	metaTs := time.Now().UnixMilli()
 	metaPlain, err := json.Marshal(protocol.PlaintextFileMeta{
-		FileID:      fileID,
-		Name:        info.Name(),
-		Mime:        mimeType,
-		Size:        info.Size(),
-		ChunkSize:   chunkSize,
-		TotalChunks: totalChunks,
-		SHA256:      fullSHA,
-		CreatedTs:   metaTs,
+		FileID:      meta.FileID,
+		Name:        meta.Name,
+		Mime:        meta.Mime,
+		Size:        meta.Size,
+		ChunkSize:   meta.ChunkSize,
+		TotalChunks: meta.TotalChunks,
+		SHA256:      meta.SHA256,
+		CreatedTs:   meta.CreatedTs,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	metaAAD := protocol.MakeAAD(roomID, "file-meta", metaMsgID, fileID, 0, metaTs)
+	metaAAD := protocol.MakeAAD(roomID, "file-meta", metaMsgID, meta.FileID, 0, metaTs)
 	metaIV, metaCT, err := protocol.EncryptGCM(key, metaPlain, metaAAD)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	metaEnv := protocol.Envelope{
 		V:              protocol.Version,
@@ -442,47 +821,109 @@ func (c *Client) SendFile(ctx context.Context, filePath string, targetDeviceID s
 		Ts:             metaTs,
 		DeviceID:       deviceID,
 		TargetDeviceID: targetDeviceID,
-		FileID:         fileID,
+		FileID:         meta.FileID,
 		IV:             base64.RawURLEncoding.EncodeToString(metaIV),
 		Ciphertext:     base64.RawURLEncoding.EncodeToString(metaCT),
 	}
-	lastRes, err := c.postJSONEnvelope(ctx, relayURL, metaEnv)
-	if err != nil {
-		return nil, err
+	if _, err := c.postJSONEnvelope(ctx, relayURL, metaEnv); err != nil {
+		return err
 	}
 
-	// 2. Stream encrypted binary chunks
-	buf := make([]byte, chunkSize)
-	for idx := 0; idx < totalChunks; idx++ {
+	buf := make([]byte, meta.ChunkSize)
+	for idx := 0; idx < meta.TotalChunks; idx++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		n, readErr := io.ReadFull(f, buf)
 		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return nil, readErr
+			return readErr
 		}
 		chunkPlain := buf[:n]
 		msgID := randomID(12)
 		ts := time.Now().UnixMilli()
-		aad := protocol.MakeAAD(roomID, "file-chunk", msgID, fileID, idx, ts)
+		aad := protocol.MakeAAD(roomID, "file-chunk", msgID, meta.FileID, idx, ts)
 		iv, ct, err := protocol.EncryptGCM(key, chunkPlain, aad)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		res, err := c.postBinaryChunk(ctx, relayURL, roomID, deviceID, targetDeviceID, msgID, fileID, idx, totalChunks, ts, iv, ct)
-		if err != nil {
-			return nil, err
+		if _, err := c.postBinaryChunk(ctx, relayURL, roomID, deviceID, targetDeviceID, msgID, meta.FileID, idx, meta.TotalChunks, ts, iv, ct); err != nil {
+			return err
 		}
-		lastRes = res
 	}
+	return nil
+}
 
-	c.recordHistory(HistoryItem{
-		ID:        fileID,
-		Direction: "out",
-		Kind:      "file",
-		Preview:   fmt.Sprintf("已发送文件：%s", info.Name()),
-		FilePath:  filePath,
-		FileName:  info.Name(),
-		Timestamp: time.Now().UnixMilli(),
-	})
-	return lastRes, nil
+func (c *Client) abortAllActiveOutgoingOnDisconnect() {
+	c.mu.Lock()
+	var cancels []context.CancelFunc
+	var dirs []string
+	for _, st := range c.outgoingOffers {
+		st.cancelled = true
+		for _, fn := range st.cancelFuncs {
+			cancels = append(cancels, fn)
+		}
+		st.cancelFuncs = make(map[string]context.CancelFunc)
+		if st.activeTransfers == 0 && st.ownedTempDir != "" {
+			dirs = append(dirs, st.ownedTempDir)
+			st.ownedTempDir = ""
+		}
+	}
+	c.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	for _, d := range dirs {
+		_ = os.RemoveAll(d)
+	}
+}
+
+func (c *Client) cleanupExpiredOffers() {
+	nowMs := time.Now().UnixMilli()
+	var dirs []string
+	c.mu.Lock()
+	for id, st := range c.outgoingOffers {
+		if (st.cancelled || nowMs > st.meta.ExpiresAt) && st.activeTransfers == 0 {
+			if st.ownedTempDir != "" {
+				dirs = append(dirs, st.ownedTempDir)
+				st.ownedTempDir = ""
+			}
+			// Drop old expired/cancelled offers after 15 minutes to keep UI clean
+			if nowMs-st.meta.ExpiresAt > int64(15*time.Minute/time.Millisecond) {
+				delete(c.outgoingOffers, id)
+			}
+		}
+	}
+	c.mu.Unlock()
+	for _, d := range dirs {
+		_ = os.RemoveAll(d)
+	}
+}
+
+func (c *Client) abortAllActiveIncomingOnDisconnect() {
+	var abortIDs []string
+	c.mu.Lock()
+	for id, o := range c.incomingOffers {
+		if o.Status == "receiving" {
+			o.Status = "cancelled"
+			o.Error = "网络连接中断，传输已中止"
+			delete(c.acceptedFiles, id)
+			abortIDs = append(abortIDs, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, id := range abortIDs {
+		c.xfer.Abort(id)
+	}
+}
+
+func (c *Client) Close() {
+	c.abortAllActiveOutgoingOnDisconnect()
+	c.abortAllActiveIncomingOnDisconnect()
+}
+
+// SendFile offers a local file to other online devices in the room (two-phase handshake).
+func (c *Client) SendFile(ctx context.Context, filePath string, targetDeviceID string) (*SendResult, error) {
+	return c.OfferFile(ctx, filePath, targetDeviceID, "")
 }
 
 func (c *Client) postJSONEnvelope(ctx context.Context, relayURL string, env protocol.Envelope) (*SendResult, error) {
@@ -552,7 +993,7 @@ func (c *Client) doSendRequest(req *http.Request) (*SendResult, error) {
 }
 
 func (c *Client) wsURL() string {
-	relayURL, roomID, deviceID, deviceName, _, _ := c.snapshotAuth()
+	relayURL, roomID, deviceID, deviceName, _, _, _ := c.snapshotAuth()
 	base := strings.Replace(relayURL, "https://", "wss://", 1)
 	base = strings.Replace(base, "http://", "ws://", 1)
 	q := url.Values{}
@@ -613,7 +1054,7 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 func (c *Client) runSession(ctx context.Context) error {
-	_, roomID, _, _, token, _ := c.snapshotAuth()
+	_, roomID, _, _, token, _, _ := c.snapshotAuth()
 	hdr := http.Header{}
 	hdr.Set("X-PC-Auth-Token", token)
 	ws, err := DialWS(c.wsURL(), hdr, 10*time.Second)
@@ -630,6 +1071,8 @@ func (c *Client) runSession(ctx context.Context) error {
 		}
 		c.mu.Unlock()
 		_ = ws.Close()
+		c.abortAllActiveOutgoingOnDisconnect()
+		c.abortAllActiveIncomingOnDisconnect()
 	}()
 
 	if c.clip.IsLocked() {
@@ -659,6 +1102,7 @@ func (c *Client) runSession(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				c.flushLockQueueIfUnlocked()
+				c.cleanupExpiredOffers()
 				ping, _ := json.Marshal(map[string]any{
 					"v":      1,
 					"type":   "ping",
@@ -711,7 +1155,7 @@ func (c *Client) sendStatusFrame(status string) {
 }
 
 func (c *Client) sendAck(ws *WSConn, msgID, status, code string) {
-	_, roomID, deviceID, _, _, _ := c.snapshotAuth()
+	_, roomID, deviceID, _, _, _, _ := c.snapshotAuth()
 	ack := protocol.Envelope{
 		V:        1,
 		Type:     "ack",
@@ -734,7 +1178,13 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 	if env.Type == "pong" || env.Type == "status" {
 		return
 	}
-	_, roomID, _, _, _, key := c.snapshotAuth()
+	if env.Type == "peer-offline" {
+		if env.DeviceID != "" {
+			c.handlePeerOffline(env.DeviceID)
+		}
+		return
+	}
+	_, roomID, _, _, _, _, key := c.snapshotAuth()
 	if err := protocol.ValidateEnvelope(&env); err != nil || env.RoomID != roomID {
 		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
 		return
@@ -802,14 +1252,102 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 		}
 		c.sendAck(ws, env.MsgID, "ok", "")
 
+	case "file-offer":
+		var offer protocol.PlaintextFileOffer
+		if err := json.Unmarshal(plain, &offer); err != nil || !protocol.IsValidFileID(offer.FileID) {
+			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			return
+		}
+		if offer.SenderDeviceID == "" {
+			offer.SenderDeviceID = env.DeviceID
+		}
+		if offer.ExpiresAt <= 0 {
+			offer.ExpiresAt = time.Now().Add(offerTTL).UnixMilli()
+		}
+		item := IncomingOffer{
+			FileID:         offer.FileID,
+			Name:           offer.Name,
+			Mime:           offer.Mime,
+			Size:           offer.Size,
+			ChunkSize:      offer.ChunkSize,
+			TotalChunks:    offer.TotalChunks,
+			SHA256:         offer.SHA256,
+			SenderDeviceID: offer.SenderDeviceID,
+			SenderName:     offer.SenderName,
+			CreatedTs:      offer.CreatedTs,
+			ExpiresAt:      offer.ExpiresAt,
+			Status:         "pending",
+		}
+		c.mu.Lock()
+		c.incomingOffers[offer.FileID] = &item
+		cb := c.OnFileOffer
+		c.mu.Unlock()
+		if cb != nil {
+			cb(item)
+		}
+		c.sendAck(ws, env.MsgID, "ok", "")
+
+	case "file-accept":
+		var acc protocol.PlaintextFileAccept
+		if err := json.Unmarshal(plain, &acc); err != nil || !protocol.IsValidFileID(acc.FileID) {
+			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			return
+		}
+		receiverID := acc.ReceiverDeviceID
+		if receiverID == "" {
+			receiverID = env.DeviceID
+		}
+		if receiverID == "" {
+			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			return
+		}
+		c.mu.Lock()
+		st, ok := c.outgoingOffers[acc.FileID]
+		if !ok || st.cancelled {
+			c.mu.Unlock()
+			c.sendAck(ws, env.MsgID, "error", "OFFER_CANCELLED")
+			return
+		}
+		if time.Now().UnixMilli() > st.meta.ExpiresAt {
+			c.mu.Unlock()
+			c.sendAck(ws, env.MsgID, "error", "OFFER_EXPIRED")
+			return
+		}
+		// Atomically reserve transfer slot under lock so cleanupExpiredOffers cannot remove ownedTempDir
+		transferKey := receiverID + ":" + randomID(6)
+		tCtx, cancel := context.WithCancel(context.Background())
+		st.activeTransfers++
+		st.cancelFuncs[transferKey] = cancel
+		c.mu.Unlock()
+
+		c.sendAck(ws, env.MsgID, "ok", "")
+		go c.streamOfferToPeer(st, receiverID, transferKey, tCtx, cancel)
+
+	case "file-cancel":
+		var cancelMsg protocol.PlaintextFileCancel
+		if err := json.Unmarshal(plain, &cancelMsg); err != nil || !protocol.IsValidFileID(cancelMsg.FileID) {
+			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
+			return
+		}
+		c.handleIncomingCancel(cancelMsg.FileID, "发送端已取消分享")
+		c.sendAck(ws, env.MsgID, "ok", "")
+
 	case "file-meta":
 		var meta protocol.PlaintextFileMeta
 		if err := json.Unmarshal(plain, &meta); err != nil {
 			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
+		c.mu.RLock()
+		accepted := c.acceptedFiles[meta.FileID]
+		c.mu.RUnlock()
+		if !accepted {
+			c.sendAck(ws, env.MsgID, "error", "NOT_ACCEPTED")
+			return
+		}
 		if err := c.xfer.RegisterMeta(meta); err != nil {
 			log.Printf("REGISTER_META_ERROR fileId=%s: %v", meta.FileID, err)
+			c.handleIncomingCancel(meta.FileID, "文件元信息校验失败")
 			c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
 			return
 		}
@@ -820,12 +1358,40 @@ func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {
 	}
 }
 
+func (c *Client) handleIncomingCancel(fileID, reason string) {
+	c.mu.Lock()
+	delete(c.acceptedFiles, fileID)
+	if o, ok := c.incomingOffers[fileID]; ok && o.Status != "done" {
+		o.Status = "cancelled"
+		o.Error = reason
+	}
+	c.mu.Unlock()
+	c.xfer.Abort(fileID)
+}
+
+func (c *Client) handlePeerOffline(deviceID string) {
+	var abortIDs []string
+	c.mu.Lock()
+	for id, o := range c.incomingOffers {
+		if o.SenderDeviceID == deviceID && o.Status != "done" {
+			o.Status = "cancelled"
+			o.Error = "发送端已离线"
+			delete(c.acceptedFiles, id)
+			abortIDs = append(abortIDs, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, id := range abortIDs {
+		c.xfer.Abort(id)
+	}
+}
+
 func (c *Client) handleBinaryFrame(ws *WSConn, payload []byte) {
 	env, ct, err := protocol.DecodeBinaryWSFrame(payload)
 	if err != nil {
 		return
 	}
-	_, roomID, _, _, _, key := c.snapshotAuth()
+	_, roomID, _, _, _, _, key := c.snapshotAuth()
 	if env.RoomID != roomID {
 		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
 		return
@@ -850,12 +1416,32 @@ func (c *Client) handleBinaryFrame(ws *WSConn, payload []byte) {
 }
 
 func (c *Client) processDecryptedChunk(ws *WSConn, env *protocol.Envelope, plain []byte) {
+	c.mu.RLock()
+	accepted := c.acceptedFiles[env.FileID]
+	c.mu.RUnlock()
+	if !accepted {
+		c.sendAck(ws, env.MsgID, "error", "NOT_ACCEPTED")
+		return
+	}
 	done, finalPath, err := c.xfer.WriteChunk(env.FileID, env.ChunkIndex, plain)
 	if err != nil {
 		log.Printf("TRANSFER_ERROR fileId=%s idx=%d: %v", env.FileID, env.ChunkIndex, err)
+		c.handleIncomingCancel(env.FileID, "文件校验或写入失败")
 		c.sendAck(ws, env.MsgID, "error", "INVALID_ENVELOPE")
 		return
 	}
+	c.mu.Lock()
+	if o, ok := c.incomingOffers[env.FileID]; ok {
+		o.ReceivedChunks++
+		if done {
+			o.Status = "done"
+			o.FilePath = finalPath
+		}
+	}
+	if done {
+		delete(c.acceptedFiles, env.FileID)
+	}
+	c.mu.Unlock()
 	if done {
 		fileName := filepath.Base(finalPath)
 		c.recordHistory(HistoryItem{

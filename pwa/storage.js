@@ -35,12 +35,20 @@ function openDb() {
   return dbPromise;
 }
 
-export async function savePairing({ roomId, cryptoKey }) {
+export async function savePairing({ roomId, cryptoKey, pwaAuthToken, deviceId, deviceName }) {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_PAIRING, "readwrite");
     // Store the non-extractable CryptoKey directly via structured clone in IndexedDB
-    tx.objectStore(STORE_PAIRING).put({ id: "active", roomId, cryptoKey, pairedAt: Date.now() });
+    tx.objectStore(STORE_PAIRING).put({
+      id: "active",
+      roomId,
+      cryptoKey,
+      pwaAuthToken,
+      deviceId,
+      deviceName,
+      pairedAt: Date.now()
+    });
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });

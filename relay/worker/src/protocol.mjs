@@ -86,18 +86,32 @@ export function constantTimeEqual(a, b) {
 export function validateJsonEnvelope(env) {
   if (!env || typeof env !== "object") return "Envelope must be a JSON object";
   if (env.v !== 1) return "Unsupported envelope version";
-  if (!["text", "file-meta", "file-chunk", "ping", "pong", "ack", "status"].includes(env.type)) {
+  if (
+    ![
+      "text",
+      "file-offer",
+      "file-accept",
+      "file-cancel",
+      "file-meta",
+      "file-chunk",
+      "ping",
+      "pong",
+      "ack",
+      "status",
+      "peer-offline"
+    ].includes(env.type)
+  ) {
     return "Invalid envelope type";
   }
   if (!RE_ROOM_ID.test(env.roomId || "")) return "Invalid roomId";
   if (!RE_MSG_ID.test(env.msgId || "")) return "Invalid msgId";
   if (!Number.isInteger(env.ts) || env.ts < 0) return "Invalid ts";
 
-  if (env.type === "text" || env.type === "file-meta" || env.type === "file-chunk") {
+  if (["text", "file-offer", "file-accept", "file-cancel", "file-meta", "file-chunk"].includes(env.type)) {
     if (!RE_IV_B64URL.test(env.iv || "")) return "Invalid iv";
     if (!RE_CT_B64URL.test(env.ciphertext || "")) return "Invalid ciphertext";
   }
-  if (env.type === "file-meta" || env.type === "file-chunk") {
+  if (["file-offer", "file-accept", "file-cancel", "file-meta", "file-chunk"].includes(env.type)) {
     if (!RE_FILE_ID.test(env.fileId || "")) return "Invalid fileId";
   }
   if (env.type === "file-chunk") {

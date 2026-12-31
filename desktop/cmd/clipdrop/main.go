@@ -22,7 +22,7 @@ import (
 	"clipdrop/desktop/internal/webui"
 )
 
-const version = "0.2.0-gui"
+const version = "0.3.0-gui"
 
 func main() {
 	var (
@@ -105,6 +105,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("client init error: %v", err)
 	}
+	defer cli.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -199,9 +200,19 @@ func main() {
 			trayCtrl.Notify("已收到文字并写入剪贴板", preview)
 		}
 	}
+	cli.OnFileOffer = func(offer client.IncomingOffer) {
+		log.Printf("FILE_OFFER fileId=%s name=%s size=%d from=%s", offer.FileID, offer.Name, offer.Size, offer.SenderName)
+		if trayCtrl != nil && !cli.IsDND() && cli.Config().Receive.NotifyOnReceive {
+			from := offer.SenderName
+			if from == "" {
+				from = "其他设备"
+			}
+			trayCtrl.Notify("收到待接收文件（请打开窗口确认）", fmt.Sprintf("%s (%s) · 来自 %s", offer.Name, formatBytes(offer.Size), from))
+		}
+	}
 	cli.OnFile = func(savedPath string, meta protocol.PlaintextFileMeta) {
-		if trayCtrl != nil && cli.Config().Receive.NotifyOnReceive {
-			trayCtrl.Notify("已收到文件（可直接 Ctrl+V）", filepath.Base(savedPath))
+		if trayCtrl != nil && !cli.IsDND() && cli.Config().Receive.NotifyOnReceive {
+			trayCtrl.Notify("文件已接收（可直接 Ctrl+V）", filepath.Base(savedPath))
 		}
 	}
 	cli.OnStatus = func(s string) {
@@ -233,4 +244,15 @@ func buildTooltip(cli *client.Client) string {
 		statusText += " · 免打扰"
 	}
 	return fmt.Sprintf("跨端快投 (%s) · %s", cli.Config().Device.Name, statusText)
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
 }

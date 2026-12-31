@@ -72,6 +72,9 @@ func Start(cli *client.Client, cfgPath string, onWake func(), onChanged func()) 
 	mux.HandleFunc("/api/local/send-text", s.requireAuth(s.handleSendText))
 	mux.HandleFunc("/api/local/send-clipboard", s.requireAuth(s.handleSendClipboard))
 	mux.HandleFunc("/api/local/send-file", s.requireAuth(s.handleSendFile))
+	mux.HandleFunc("/api/local/accept-file", s.requireAuth(s.handleAcceptFile))
+	mux.HandleFunc("/api/local/dismiss-file", s.requireAuth(s.handleDismissFile))
+	mux.HandleFunc("/api/local/cancel-offer", s.requireAuth(s.handleCancelOffer))
 	mux.HandleFunc("/api/local/invite-desktop", s.requireAuth(s.handleInviteDesktop))
 	mux.HandleFunc("/api/local/join-desktop", s.requireAuth(s.handleJoinDesktop))
 	mux.HandleFunc("/api/local/rotate-room", s.requireAuth(s.handleRotateRoom))
@@ -210,6 +213,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"onboardingDone": cfg.Startup.OnboardingCompleted,
 		"devices":        devices,
 		"history":        s.cli.History(),
+		"incomingOffers": s.cli.IncomingOffers(),
+		"outgoingOffers": s.cli.OutgoingOffers(),
 	})
 }
 
@@ -261,6 +266,9 @@ func (s *Server) handleSendFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "解析上传文件失败"})
 		return
 	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未选择文件"})
@@ -273,7 +281,6 @@ func (s *Server) handleSendFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	defer os.RemoveAll(tmpDir)
 
 	safeBase := filepath.Base(header.Filename)
 	if safeBase == "" || safeBase == "." || safeBase == "/" {
@@ -282,23 +289,85 @@ func (s *Server) handleSendFile(w http.ResponseWriter, r *http.Request) {
 	tmpPath := filepath.Join(tmpDir, safeBase)
 	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
+		_ = os.RemoveAll(tmpDir)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	if _, err := io.Copy(dst, file); err != nil {
 		_ = dst.Close()
+		_ = os.RemoveAll(tmpDir)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	_ = dst.Close()
 
 	targetDeviceID := r.FormValue("targetDeviceId")
-	res, err := s.cli.SendFile(r.Context(), tmpPath, targetDeviceID)
+	// tmpDir ownership transfers to cli.OfferFile so peers can download on demand until expiry/cancel.
+	res, err := s.cli.OfferFile(r.Context(), tmpPath, targetDeviceID, tmpDir)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "delivered": res.Delivered, "totalTargets": res.TotalTargets})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"fileId":       res.FileID,
+		"delivered":    res.Delivered,
+		"totalTargets": res.TotalTargets,
+	})
+}
+
+func (s *Server) handleAcceptFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var body struct {
+		FileID string `json:"fileId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.FileID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 fileId"})
+		return
+	}
+	if err := s.cli.AcceptIncomingOffer(r.Context(), body.FileID); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDismissFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var body struct {
+		FileID string `json:"fileId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.FileID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 fileId"})
+		return
+	}
+	s.cli.DismissIncomingOffer(body.FileID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleCancelOffer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var body struct {
+		FileID string `json:"fileId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.FileID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 fileId"})
+		return
+	}
+	if err := s.cli.CancelOutgoingOffer(r.Context(), body.FileID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleInviteDesktop(w http.ResponseWriter, r *http.Request) {

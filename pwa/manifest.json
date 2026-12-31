@@ -3,6 +3,9 @@
   "short_name": "跨端快投",
   "start_url": "/",
   "display": "standalone",
+  "launch_handler": {
+    "client_mode": "navigate-existing"
+  },
   "background_color": "#0f172a",
   "theme_color": "#0f172a",
   "icons": [
