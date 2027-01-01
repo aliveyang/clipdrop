@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	chunkSendConcurrency = 4
+	chunkSendConcurrency = 2
 	chunkMaxRetries      = 3
 )
 
@@ -463,6 +463,15 @@ func (c *Client) streamOfferToPeer(st *outgoingOfferState, receiverDeviceID stri
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("STREAM_OFFER_ERROR fileId=%s peer=%s: %v", meta.FileID, receiverDeviceID, err)
+			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _, _, cancelErr := c.sendEncryptedEnvelope(cancelCtx, "file-cancel", meta.FileID, receiverDeviceID, protocol.PlaintextFileCancel{
+				FileID: meta.FileID,
+				Reason: "transfer_failed",
+			})
+			cancelTimeout()
+			if cancelErr != nil {
+				log.Printf("STREAM_CANCEL_NOTIFY_ERROR fileId=%s peer=%s: %v", meta.FileID, receiverDeviceID, cancelErr)
+			}
 		}
 		return
 	}

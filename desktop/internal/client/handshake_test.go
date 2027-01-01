@@ -10,8 +10,12 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -310,5 +314,97 @@ func TestOfferAcceptAndCancelLifecycle(t *testing.T) {
 
 	if err := cli.AcceptIncomingOffer(context.Background(), "file-hand-0002"); err == nil {
 		t.Fatal("expected AcceptIncomingOffer to fail after peer-offline")
+	}
+}
+
+func TestStreamOfferSendsFileCancelOnFailure(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		cancelEnvs  []protocol.Envelope
+		chunkHitCnt int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/send" {
+			http.NotFound(w, r)
+			return
+		}
+		ct := r.Header.Get("Content-Type")
+		if strings.Contains(ct, "application/octet-stream") {
+			mu.Lock()
+			chunkHitCnt++
+			mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"ok":false,"code":"INTERNAL_ERROR"}`))
+			return
+		}
+		var env protocol.Envelope
+		if err := json.NewDecoder(r.Body).Decode(&env); err == nil && env.Type == "file-cancel" {
+			mu.Lock()
+			cancelEnvs = append(cancelEnvs, env)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"delivered":1,"totalTargets":1,"acks":[{"deviceId":"peer-rx-001","status":"ok"}]}`))
+	}))
+	defer srv.Close()
+
+	saveDir := t.TempDir()
+	cfg, err := config.NewDefault("TestPC", srv.URL, saveDir)
+	if err != nil {
+		t.Fatalf("NewDefault: %v", err)
+	}
+	xfer, err := transfer.NewManager(saveDir, 24, 200)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(xfer.Close)
+	cli, err := New(cfg, &clipboard.NoopWriter{}, xfer)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	t.Cleanup(cli.Close)
+
+	srcPath := filepath.Join(t.TempDir(), "fail.bin")
+	payload := []byte("0123456789abcdef")
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	sum := sha256.Sum256(payload)
+	nowMs := time.Now().UnixMilli()
+	st := &outgoingOfferState{
+		meta: protocol.PlaintextFileOffer{
+			FileID:      "file-fail-001",
+			Name:        "fail.bin",
+			Mime:        "application/octet-stream",
+			Size:        int64(len(payload)),
+			ChunkSize:   len(payload),
+			TotalChunks: 1,
+			SHA256:      hex.EncodeToString(sum[:]),
+			CreatedTs:   nowMs,
+			ExpiresAt:   nowMs + int64(5*time.Minute/time.Millisecond),
+		},
+		filePath:        srcPath,
+		targetDeviceID:  "peer-rx-001",
+		activeTransfers: 1,
+		cancelFuncs:     make(map[string]context.CancelFunc),
+	}
+	tCtx, cancel := context.WithCancel(context.Background())
+	st.cancelFuncs["peer-rx-001"] = cancel
+
+	cli.streamOfferToPeer(st, "peer-rx-001", "peer-rx-001", tCtx, cancel)
+
+	mu.Lock()
+	gotCancels := append([]protocol.Envelope(nil), cancelEnvs...)
+	gotChunks := chunkHitCnt
+	mu.Unlock()
+
+	if gotChunks != chunkMaxRetries {
+		t.Fatalf("expected %d chunk retries, got %d", chunkMaxRetries, gotChunks)
+	}
+	if len(gotCancels) != 1 {
+		t.Fatalf("expected 1 file-cancel envelope on stream failure, got %d", len(gotCancels))
+	}
+	if gotCancels[0].FileID != "file-fail-001" || gotCancels[0].TargetDeviceID != "peer-rx-001" {
+		t.Fatalf("unexpected file-cancel target: %+v", gotCancels[0])
 	}
 }

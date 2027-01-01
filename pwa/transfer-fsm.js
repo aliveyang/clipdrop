@@ -15,6 +15,7 @@ export const OFFER_STATUS = Object.freeze({
 export const MAX_FILE_BYTES = 200 * 1024 * 1024;
 export const OFFER_TTL_MS = 5 * 60 * 1000;
 export const REPLAY_WINDOW_MS = 5 * 60 * 1000;
+export const RECEIVE_STALL_TIMEOUT_MS = 30_000;
 
 const RE_SHA256_HEX = /^[0-9a-fA-F]{64}$/;
 
@@ -105,6 +106,7 @@ export class TransferStore {
       expiresAt: offer.expiresAt || now + OFFER_TTL_MS,
       status: OFFER_STATUS.PENDING,
       receivedChunks: 0,
+      lastProgressAt: 0,
       error: "",
       transfer: null
     };
@@ -125,14 +127,16 @@ export class TransferStore {
     }
     o.status = OFFER_STATUS.ACCEPTING;
     o.receivedChunks = 0;
+    o.lastProgressAt = now;
     o.error = "";
     return { ok: true, offer: o };
   }
 
-  confirmAccept(fileId) {
+  confirmAccept(fileId, now = Date.now()) {
     const o = this.incoming.get(fileId);
     if (o && o.status === OFFER_STATUS.ACCEPTING) {
       o.status = OFFER_STATUS.RECEIVING;
+      o.lastProgressAt = now;
     }
   }
 
@@ -175,13 +179,14 @@ export class TransferStore {
     return { ok: true, offer: o };
   }
 
-  registerIncomingMeta(meta, sink = null) {
+  registerIncomingMeta(meta, sink = null, now = Date.now()) {
     const check = this.validateIncomingMeta(meta);
     if (!check.ok) return check;
     const o = check.offer;
     this._releaseIncomingBuffer(o);
     o.status = OFFER_STATUS.RECEIVING;
     o.receivedChunks = 0;
+    o.lastProgressAt = now;
     o.transfer = {
       meta,
       sink,
@@ -224,7 +229,7 @@ export class TransferStore {
    * Called strictly AFTER async sink.write() completes.
    * Returns shouldFinalize=true at most once (guarded by tr.finalizing).
    */
-  commitIncomingChunk(fileId, chunkIndex) {
+  commitIncomingChunk(fileId, chunkIndex, now = Date.now()) {
     const o = this.incoming.get(fileId);
     const tr = o?.transfer;
     if (!o || !tr || !isAcceptableStatus(o.status)) {
@@ -234,6 +239,7 @@ export class TransferStore {
       tr.receivedFlags[chunkIndex] = 2;
       tr.receivedCount += 1;
       o.receivedChunks = tr.receivedCount;
+      o.lastProgressAt = now;
     }
     const shouldFinalize = tr.receivedCount === tr.meta.totalChunks && !tr.finalizing;
     if (shouldFinalize) {
@@ -294,6 +300,25 @@ export class TransferStore {
     for (const o of this.incoming.values()) {
       if (o.status === OFFER_STATUS.PENDING && now > o.expiresAt) {
         o.status = OFFER_STATUS.EXPIRED;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  expireStalledIncoming(now = Date.now(), timeoutMs = RECEIVE_STALL_TIMEOUT_MS) {
+    let changed = false;
+    for (const o of this.incoming.values()) {
+      if (!isAcceptableStatus(o.status)) continue;
+      if (!o.lastProgressAt) {
+        o.lastProgressAt = now;
+        continue;
+      }
+      if (o.transfer?.finalizing) continue;
+      if (now - o.lastProgressAt >= timeoutMs) {
+        this._releaseIncomingBuffer(o);
+        o.status = OFFER_STATUS.CANCELLED;
+        o.error = "传输超时，已中止接收";
         changed = true;
       }
     }

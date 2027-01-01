@@ -432,7 +432,10 @@ export class RoomDO {
       return errorResponse("DEVICE_OFFLINE", 409, "No reachable target desktop clients");
     }
 
-    const acks = await this._waitForAcks(msgId, targets, this._num("ACK_TIMEOUT_MS", 2500));
+    const ackTimeoutMs = isChunk
+      ? this._num("CHUNK_ACK_TIMEOUT_MS", 8000)
+      : this._num("ACK_TIMEOUT_MS", 2500);
+    const acks = await this._waitForAcks(msgId, targets, ackTimeoutMs);
     const delivered = acks.filter((a) => a.status === "ok" || a.status === "locked").length;
     return jsonResponse({ ok: true, msgId, delivered, totalTargets: targets.length, acks });
   }

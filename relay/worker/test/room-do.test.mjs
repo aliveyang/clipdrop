@@ -55,6 +55,7 @@ function makeRoomDO(envOverrides = {}) {
   const env = {
     MAX_DEVICES_PER_ROOM: "10",
     ACK_TIMEOUT_MS: "200",
+    CHUNK_ACK_TIMEOUT_MS: "200",
     TEXT_RATE_PER_MIN: "30",
     TEXT_BURST: "15",
     CHUNK_RATE_PER_MIN: "120",
@@ -702,4 +703,67 @@ test("RoomDO treats PWA as a first-class peer (PWA-A <-> PWA-B text, file-offer/
   assert.ok(wsPwaB.sent[2] instanceof Uint8Array);
   await room.webSocketMessage(wsPwaB, JSON.stringify({ v: 1, type: "ack", msgId: "pwa-chunk-01", status: "ok" }));
   assert.equal((await (await chunkP).json()).delivered, 1);
+});
+
+test("RoomDO uses CHUNK_ACK_TIMEOUT_MS for binary file-chunk and ACK_TIMEOUT_MS for text", async () => {
+  const roomId = "ChunkTimeoutRoom123456";
+  const token = "pc_chunk_token_0123456789abcdef0123456789";
+  const { ctx, room } = makeRoomDO({ ACK_TIMEOUT_MS: "50", CHUNK_ACK_TIMEOUT_MS: "250" });
+
+  await room.fetch(
+    new Request("https://relay.test/api/room/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
+      body: JSON.stringify({ roomId, deviceId: "dev-rx-0001", name: "Phone" })
+    })
+  );
+  const ws = new MockSocket();
+  ctx.acceptWebSocket(ws);
+  ws.serializeAttachment({ roomId, deviceId: "dev-rx-0001", name: "Phone", kind: "pwa", status: "online" });
+
+  // Text envelope times out quickly at ACK_TIMEOUT_MS (50ms)
+  const txtRes = await room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-PC-Auth-Token": token },
+      body: JSON.stringify({
+        v: 1,
+        type: "text",
+        roomId,
+        msgId: "txt-short-to-1",
+        ts: Date.now(),
+        iv: "AAAAAAAAAAAAAAAA",
+        ciphertext: "BBBBBBBBBBBBBBBBBBBBBBBB"
+      })
+    })
+  );
+  const txtJson = await txtRes.json();
+  assert.equal(txtJson.delivered, 0);
+  assert.equal(txtJson.acks[0].status, "timeout");
+
+  // Binary chunk succeeds when ACK arrives after ACK_TIMEOUT_MS (50ms) but before CHUNK_ACK_TIMEOUT_MS (250ms)
+  const chunkP = room.fetch(
+    new Request("https://relay.test/api/send", {
+      method: "POST",
+      headers: {
+        "X-PC-Auth-Token": token,
+        "Content-Type": "application/octet-stream",
+        "X-Envelope-Version": "1",
+        "X-Msg-Type": "file-chunk",
+        "X-Room-Id": roomId,
+        "X-Msg-Id": "chunk-wide-to-1",
+        "X-File-Id": "file-wide-0001",
+        "X-Chunk-Index": "0",
+        "X-Total-Chunks": "1",
+        "X-Ts": String(Date.now()),
+        "X-IV": "AAAAAAAAAAAAAAAA"
+      },
+      body: new Uint8Array(32).fill(3)
+    })
+  );
+  await new Promise((r) => setTimeout(r, 100));
+  await room.webSocketMessage(ws, JSON.stringify({ v: 1, type: "ack", msgId: "chunk-wide-to-1", status: "ok" }));
+  const chunkJson = await (await chunkP).json();
+  assert.equal(chunkJson.delivered, 1);
+  assert.equal(chunkJson.acks[0].status, "ok");
 });

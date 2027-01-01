@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OFFER_STATUS, ReplayGuard, TransferStore } from "../pwa/transfer-fsm.js";
+import { OFFER_STATUS, RECEIVE_STALL_TIMEOUT_MS, ReplayGuard, TransferStore } from "../pwa/transfer-fsm.js";
 import { IncrementalSha256, sha256BlobStream } from "../pwa/sha256.js";
 import { MemoryReceiveSink } from "../pwa/file-sink.js";
 import { sha256Hex } from "../pwa/crypto.js";
@@ -222,4 +222,50 @@ test("TransferStore begin/commit chunk protocol prevents early or duplicate fina
   // Re-commit / late retry while finalizing must NOT trigger a second finalize
   const c0Again = store.commitIncomingChunk("conc-0001", 0);
   assert.equal(c0Again.shouldFinalize, false);
+});
+
+test("TransferStore expireStalledIncoming aborts stuck RECEIVING/ACCEPTING offers and cleans up sink", () => {
+  const store = new TransferStore();
+  const t0 = 1_700_000_000_000;
+  let abortedCount = 0;
+  const mockSink = { abort() { abortedCount += 1; } };
+
+  store.receiveOffer(
+    {
+      fileId: "stall-0001",
+      name: "stuck.bin",
+      size: 20,
+      chunkSize: 10,
+      totalChunks: 2,
+      sha256: VALID_SHA,
+      senderDeviceId: "sender",
+      expiresAt: t0 + 120_000
+    },
+    "sender",
+    t0
+  );
+  store.beginAccept("stall-0001", t0);
+  store.registerIncomingMeta(
+    { fileId: "stall-0001", size: 20, chunkSize: 10, totalChunks: 2, sha256: VALID_SHA },
+    mockSink,
+    t0 + 1_000
+  );
+
+  // Progress at t0+10_000 resets inactivity timer
+  const b0 = store.beginIncomingChunk("stall-0001", 0, new Uint8Array(10));
+  assert.equal(b0.ok, true);
+  store.commitIncomingChunk("stall-0001", 0, t0 + 10_000);
+
+  // Just before timeout: still receiving
+  assert.equal(store.expireStalledIncoming(t0 + 10_000 + RECEIVE_STALL_TIMEOUT_MS - 1), false);
+  assert.equal(store.incoming.get("stall-0001").status, OFFER_STATUS.RECEIVING);
+  assert.equal(abortedCount, 0);
+
+  // At timeout: aborted cleanly, sink.abort() invoked, error set
+  assert.equal(store.expireStalledIncoming(t0 + 10_000 + RECEIVE_STALL_TIMEOUT_MS), true);
+  const stuck = store.incoming.get("stall-0001");
+  assert.equal(stuck.status, OFFER_STATUS.CANCELLED);
+  assert.equal(stuck.transfer, null);
+  assert.equal(abortedCount, 1);
+  assert.ok(stuck.error.includes("超时"));
 });

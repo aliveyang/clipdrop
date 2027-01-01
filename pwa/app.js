@@ -668,10 +668,14 @@ async function initPairing() {
   if (state.statusTimer) clearInterval(state.statusTimer);
   state.statusTimer = setInterval(refreshRoomStatus, 8000);
   if (state.uiTickTimer) clearInterval(state.uiTickTimer);
-  state.uiTickTimer = setInterval(
-    () => tickCountdowns(store, rerenderIncoming, rerenderOutgoing),
-    1000
-  );
+  state.uiTickTimer = setInterval(() => {
+    if (store.expireStalledIncoming()) {
+      setFeedback("文件接收超时，已中止并清理缓存", "error");
+      rerenderIncoming();
+      releaseWakeLockIfIdle();
+    }
+    tickCountdowns(store, rerenderIncoming, rerenderOutgoing);
+  }, 1000);
 
   const sp = new URLSearchParams(window.location.search);
   const hasSharedFlag = sp.get("shared") === "1";
