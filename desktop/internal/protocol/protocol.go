@@ -95,6 +95,7 @@ type PlaintextFileAccept struct {
 	FileID           string `json:"fileId"`
 	ReceiverDeviceID string `json:"receiverDeviceId"`
 	ReceiverName     string `json:"receiverName"`
+	ReceivedChunks   []int  `json:"receivedChunks,omitempty"`
 }
 
 type PlaintextFileCancel struct {

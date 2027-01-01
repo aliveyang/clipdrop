@@ -408,3 +408,76 @@ func TestStreamOfferSendsFileCancelOnFailure(t *testing.T) {
 		t.Fatalf("unexpected file-cancel target: %+v", gotCancels[0])
 	}
 }
+
+func TestStreamOfferSkipsReceivedChunksOnResume(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sentIdxs []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/send" {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.Contains(r.Header.Get("Content-Type"), "application/octet-stream") {
+			mu.Lock()
+			sentIdxs = append(sentIdxs, r.Header.Get("X-Chunk-Index"))
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"delivered":1,"totalTargets":1,"acks":[{"deviceId":"peer-rx-002","status":"ok"}]}`))
+	}))
+	defer srv.Close()
+
+	saveDir := t.TempDir()
+	cfg, err := config.NewDefault("TestPC", srv.URL, saveDir)
+	if err != nil {
+		t.Fatalf("NewDefault: %v", err)
+	}
+	xfer, err := transfer.NewManager(saveDir, 24, 200)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(xfer.Close)
+	cli, err := New(cfg, &clipboard.NoopWriter{}, xfer)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	t.Cleanup(cli.Close)
+
+	srcPath := filepath.Join(t.TempDir(), "resume.bin")
+	payload := []byte("0123456789abcdefghijXYZ")
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	sum := sha256.Sum256(payload)
+	nowMs := time.Now().UnixMilli()
+	st := &outgoingOfferState{
+		meta: protocol.PlaintextFileOffer{
+			FileID:      "file-resume-snd",
+			Name:        "resume.bin",
+			Mime:        "application/octet-stream",
+			Size:        int64(len(payload)),
+			ChunkSize:   10,
+			TotalChunks: 3,
+			SHA256:      hex.EncodeToString(sum[:]),
+			CreatedTs:   nowMs,
+			ExpiresAt:   nowMs + int64(5*time.Minute/time.Millisecond),
+		},
+		filePath:        srcPath,
+		targetDeviceID:  "peer-rx-002",
+		activeTransfers: 1,
+		cancelFuncs:     make(map[string]context.CancelFunc),
+	}
+	tCtx, cancel := context.WithCancel(context.Background())
+	st.cancelFuncs["peer-rx-002"] = cancel
+
+	cli.streamOfferToPeer(st, "peer-rx-002", "peer-rx-002", tCtx, cancel, []int{0, 2})
+
+	mu.Lock()
+	got := append([]string(nil), sentIdxs...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "1" {
+		t.Fatalf("expected only chunk index 1 to be sent on resume, got %v", got)
+	}
+}

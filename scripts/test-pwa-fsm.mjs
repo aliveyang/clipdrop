@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OFFER_STATUS, RECEIVE_STALL_TIMEOUT_MS, ReplayGuard, TransferStore } from "../pwa/transfer-fsm.js";
+import {
+  OFFER_STATUS,
+  RECEIVE_STALL_TIMEOUT_MS,
+  ReplayGuard,
+  TransferStore,
+  buildAcceptPayload
+} from "../pwa/transfer-fsm.js";
 import { IncrementalSha256, sha256BlobStream } from "../pwa/sha256.js";
 import { MemoryReceiveSink } from "../pwa/file-sink.js";
 import { sha256Hex } from "../pwa/crypto.js";
@@ -261,11 +267,82 @@ test("TransferStore expireStalledIncoming aborts stuck RECEIVING/ACCEPTING offer
   assert.equal(store.incoming.get("stall-0001").status, OFFER_STATUS.RECEIVING);
   assert.equal(abortedCount, 0);
 
-  // At timeout: aborted cleanly, sink.abort() invoked, error set
+  // At timeout: paused cleanly (preserves partial for resume), sink.pause() invoked if present
   assert.equal(store.expireStalledIncoming(t0 + 10_000 + RECEIVE_STALL_TIMEOUT_MS), true);
   const stuck = store.incoming.get("stall-0001");
   assert.equal(stuck.status, OFFER_STATUS.CANCELLED);
   assert.equal(stuck.transfer, null);
   assert.equal(abortedCount, 1);
   assert.ok(stuck.error.includes("超时"));
+});
+
+test("TransferStore resumable transfers track initialReceivedChunks, pause vs abort sink, and build backwards-compatible accept payload", () => {
+  // Backwards-compatible payload omits receivedChunks when empty
+  assert.deepEqual(buildAcceptPayload("f1", "d1", "Phone", []), {
+    fileId: "f1",
+    receiverDeviceId: "d1",
+    receiverName: "Phone"
+  });
+  assert.deepEqual(buildAcceptPayload("f1", "d1", "Phone", [2, 0, 2, -1]), {
+    fileId: "f1",
+    receiverDeviceId: "d1",
+    receiverName: "Phone",
+    receivedChunks: [0, 2]
+  });
+
+  const store = new TransferStore();
+  const t0 = 1_700_000_000_000;
+  let paused = 0;
+  let aborted = 0;
+  const sink = {
+    pause() { paused += 1; },
+    abort() { aborted += 1; }
+  };
+
+  store.receiveOffer(
+    {
+      fileId: "resume-0001",
+      name: "r.bin",
+      size: 25,
+      chunkSize: 10,
+      totalChunks: 3,
+      sha256: VALID_SHA,
+      senderDeviceId: "sender",
+      expiresAt: t0 + 120_000
+    },
+    "sender",
+    t0
+  );
+  store.beginAccept("resume-0001", t0);
+  const reg = store.registerIncomingMeta(
+    { fileId: "resume-0001", size: 25, chunkSize: 10, totalChunks: 3, sha256: VALID_SHA },
+    sink,
+    t0,
+    [0, 2]
+  );
+  assert.equal(reg.ok, true);
+  assert.equal(store.incoming.get("resume-0001").receivedChunks, 2);
+  assert.deepEqual(store.listReceivedChunks("resume-0001"), [0, 2]);
+
+  // Duplicate already-received chunk is ignored
+  const dup = store.beginIncomingChunk("resume-0001", 0, new Uint8Array(10));
+  assert.equal(dup.ok && dup.duplicate, true);
+
+  // Stall timeout pauses sink (retains partial) instead of aborting
+  assert.equal(store.expireStalledIncoming(t0 + RECEIVE_STALL_TIMEOUT_MS), true);
+  assert.equal(paused, 1);
+  assert.equal(aborted, 0);
+
+  // Explicit dismiss calls abort()
+  store.incoming.get("resume-0001").status = OFFER_STATUS.PENDING;
+  store.beginAccept("resume-0001", t0);
+  const reg2 = store.registerIncomingMeta(
+    { fileId: "resume-0001", size: 25, chunkSize: 10, totalChunks: 3, sha256: VALID_SHA },
+    sink,
+    t0,
+    [0, 2]
+  );
+  assert.equal(reg2.ok, true);
+  store.dismissIncoming("resume-0001");
+  assert.equal(aborted, 1);
 });

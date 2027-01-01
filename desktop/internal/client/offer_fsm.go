@@ -267,8 +267,9 @@ func (c *Client) AcceptIncomingOffer(ctx context.Context, fileID string) error {
 		return errors.New("该文件分享已过期")
 	}
 	senderDeviceID := offer.SenderDeviceID
+	received := c.xfer.ReceivedChunks(offer.FileID, offer.Size, offer.ChunkSize, offer.SHA256)
 	offer.Status = OfferAccepting
-	offer.ReceivedChunks = 0
+	offer.ReceivedChunks = len(received)
 	offer.Error = ""
 	c.mu.Unlock()
 
@@ -277,6 +278,7 @@ func (c *Client) AcceptIncomingOffer(ctx context.Context, fileID string) error {
 		FileID:           fileID,
 		ReceiverDeviceID: deviceID,
 		ReceiverName:     deviceName,
+		ReceivedChunks:   received,
 	})
 	if err != nil {
 		c.rollbackAccept(fileID, err.Error())
@@ -380,7 +382,7 @@ func (c *Client) handleFileAcceptWithAck(ack func(msgID, status, code string), e
 	c.mu.Unlock()
 
 	ack(env.MsgID, "ok", "")
-	go c.streamOfferToPeer(st, receiverID, transferKey, tCtx, cancel)
+	go c.streamOfferToPeer(st, receiverID, transferKey, tCtx, cancel, acc.ReceivedChunks)
 }
 
 func (c *Client) handleFileMeta(ws *WSConn, env *protocol.Envelope, meta protocol.PlaintextFileMeta) {
@@ -437,11 +439,16 @@ func (c *Client) handlePeerOffline(deviceID string) {
 	}
 }
 
-func (c *Client) streamOfferToPeer(st *outgoingOfferState, receiverDeviceID string, transferKey string, tCtx context.Context, cancel context.CancelFunc) {
+func (c *Client) streamOfferToPeer(st *outgoingOfferState, receiverDeviceID string, transferKey string, tCtx context.Context, cancel context.CancelFunc, skipChunks ...[]int) {
 	c.mu.RLock()
 	filePath := st.filePath
 	meta := st.meta
 	c.mu.RUnlock()
+
+	var resumeSkip []int
+	if len(skipChunks) > 0 {
+		resumeSkip = skipChunks[0]
+	}
 
 	defer func() {
 		cancel()
@@ -459,7 +466,7 @@ func (c *Client) streamOfferToPeer(st *outgoingOfferState, receiverDeviceID stri
 		}
 	}()
 
-	err := c.streamFileBytes(tCtx, filePath, meta, receiverDeviceID)
+	err := c.streamFileBytes(tCtx, filePath, meta, receiverDeviceID, resumeSkip)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("STREAM_OFFER_ERROR fileId=%s peer=%s: %v", meta.FileID, receiverDeviceID, err)
@@ -480,7 +487,7 @@ func (c *Client) streamOfferToPeer(st *outgoingOfferState, receiverDeviceID stri
 	c.mu.Unlock()
 }
 
-func (c *Client) streamFileBytes(ctx context.Context, filePath string, meta protocol.PlaintextFileOffer, targetDeviceID string) error {
+func (c *Client) streamFileBytes(ctx context.Context, filePath string, meta protocol.PlaintextFileOffer, targetDeviceID string, skipChunks ...[]int) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err
@@ -501,20 +508,39 @@ func (c *Client) streamFileBytes(ctx context.Context, filePath string, meta prot
 		return err
 	}
 
+	skipSet := make(map[int]bool)
+	if len(skipChunks) > 0 {
+		for _, idx := range skipChunks[0] {
+			if idx >= 0 && idx < meta.TotalChunks {
+				skipSet[idx] = true
+			}
+		}
+	}
+
+	pendingIndices := make([]int, 0, meta.TotalChunks)
+	for idx := 0; idx < meta.TotalChunks; idx++ {
+		if !skipSet[idx] {
+			pendingIndices = append(pendingIndices, idx)
+		}
+	}
+	if len(pendingIndices) == 0 {
+		return nil
+	}
+
 	relayURL, roomID, deviceID, _, token, _, key := c.snapshotAuth()
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
 	workers := chunkSendConcurrency
-	if meta.TotalChunks < workers {
-		workers = meta.TotalChunks
+	if len(pendingIndices) < workers {
+		workers = len(pendingIndices)
 	}
 	if workers < 1 {
 		workers = 1
 	}
 
-	jobs := make(chan int, meta.TotalChunks)
-	for idx := 0; idx < meta.TotalChunks; idx++ {
+	jobs := make(chan int, len(pendingIndices))
+	for _, idx := range pendingIndices {
 		jobs <- idx
 	}
 	close(jobs)
@@ -661,17 +687,17 @@ func (c *Client) cleanupExpiredOffers() {
 }
 
 func (c *Client) abortAllActiveIncomingOnDisconnect() {
-	var abortIDs []string
+	var pauseIDs []string
 	c.mu.Lock()
 	for id, o := range c.incomingOffers {
 		if isAcceptableState(o.Status) {
 			o.Status = OfferCancelled
 			o.Error = "网络连接中断，传输已中止"
-			abortIDs = append(abortIDs, id)
+			pauseIDs = append(pauseIDs, id)
 		}
 	}
 	c.mu.Unlock()
-	for _, id := range abortIDs {
-		c.xfer.Abort(id)
+	for _, id := range pauseIDs {
+		c.xfer.Pause(id)
 	}
 }

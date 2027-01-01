@@ -179,20 +179,30 @@ export class TransferStore {
     return { ok: true, offer: o };
   }
 
-  registerIncomingMeta(meta, sink = null, now = Date.now()) {
+  registerIncomingMeta(meta, sink = null, now = Date.now(), initialReceivedChunks = []) {
     const check = this.validateIncomingMeta(meta);
     if (!check.ok) return check;
     const o = check.offer;
-    this._releaseIncomingBuffer(o);
+    this._releaseIncomingBuffer(o, true);
+    const receivedFlags = new Uint8Array(meta.totalChunks); // 0=missing, 1=writing, 2=written
+    let receivedCount = 0;
+    if (Array.isArray(initialReceivedChunks)) {
+      for (const idx of initialReceivedChunks) {
+        if (Number.isInteger(idx) && idx >= 0 && idx < meta.totalChunks && receivedFlags[idx] === 0) {
+          receivedFlags[idx] = 2;
+          receivedCount += 1;
+        }
+      }
+    }
     o.status = OFFER_STATUS.RECEIVING;
-    o.receivedChunks = 0;
+    o.receivedChunks = receivedCount;
     o.lastProgressAt = now;
     o.transfer = {
       meta,
       sink,
       chunks: sink ? null : new Array(meta.totalChunks),
-      receivedFlags: new Uint8Array(meta.totalChunks), // 0=missing, 1=writing, 2=written
-      receivedCount: 0,
+      receivedFlags,
+      receivedCount,
       finalizing: false
     };
     return { ok: true, offer: o };
@@ -277,10 +287,10 @@ export class TransferStore {
     this._releaseIncomingBuffer(o);
   }
 
-  cancelIncoming(fileId, reason) {
+  cancelIncoming(fileId, reason, preservePartial = false) {
     const o = this.incoming.get(fileId);
     if (!o) return false;
-    this._releaseIncomingBuffer(o);
+    this._releaseIncomingBuffer(o, preservePartial);
     if (o.status !== OFFER_STATUS.DONE) {
       o.status = OFFER_STATUS.CANCELLED;
       o.error = reason || "已取消";
@@ -289,10 +299,24 @@ export class TransferStore {
     return false;
   }
 
+  pauseIncoming(fileId, reason) {
+    return this.cancelIncoming(fileId, reason || "传输已暂停，可重试续传", true);
+  }
+
   dismissIncoming(fileId) {
     const o = this.incoming.get(fileId);
-    if (o) this._releaseIncomingBuffer(o);
+    if (o) this._releaseIncomingBuffer(o, false);
     return this.incoming.delete(fileId);
+  }
+
+  listReceivedChunks(fileId) {
+    const tr = this.incoming.get(fileId)?.transfer;
+    if (!tr) return [];
+    const out = [];
+    for (let i = 0; i < tr.receivedFlags.length; i++) {
+      if (tr.receivedFlags[i] === 2) out.push(i);
+    }
+    return out;
   }
 
   expirePendingIncoming(now = Date.now()) {
@@ -316,7 +340,7 @@ export class TransferStore {
       }
       if (o.transfer?.finalizing) continue;
       if (now - o.lastProgressAt >= timeoutMs) {
-        this._releaseIncomingBuffer(o);
+        this._releaseIncomingBuffer(o, true);
         o.status = OFFER_STATUS.CANCELLED;
         o.error = "传输超时，已中止接收";
         changed = true;
@@ -408,7 +432,7 @@ export class TransferStore {
     }
     for (const o of this.incoming.values()) {
       if (isAcceptableStatus(o.status)) {
-        this._releaseIncomingBuffer(o);
+        this._releaseIncomingBuffer(o, true);
         o.status = OFFER_STATUS.CANCELLED;
         o.error = "网络连接中断，传输已中止";
         incomingChanged = true;
@@ -429,11 +453,17 @@ export class TransferStore {
     st.progress.clear();
   }
 
-  _releaseIncomingBuffer(o) {
+  _releaseIncomingBuffer(o, preservePartial = false) {
     const tr = o?.transfer;
     if (!tr) return;
     if (tr.chunks) tr.chunks.length = 0;
-    if (tr.sink && typeof tr.sink.abort === "function") {
+    if (preservePartial && tr.sink && typeof tr.sink.pause === "function") {
+      try {
+        tr.sink.pause();
+      } catch {
+        // Ignore
+      }
+    } else if (tr.sink && typeof tr.sink.abort === "function") {
       try {
         tr.sink.abort();
       } catch {
@@ -442,4 +472,15 @@ export class TransferStore {
     }
     o.transfer = null;
   }
+}
+
+export function buildAcceptPayload(fileId, receiverDeviceId, receiverName, receivedChunks = []) {
+  const payload = { fileId, receiverDeviceId, receiverName };
+  if (Array.isArray(receivedChunks) && receivedChunks.length > 0) {
+    const sorted = [...new Set(receivedChunks.filter((i) => Number.isInteger(i) && i >= 0))].sort(
+      (a, b) => a - b
+    );
+    if (sorted.length > 0) payload.receivedChunks = sorted;
+  }
+  return payload;
 }

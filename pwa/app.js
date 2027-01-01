@@ -9,7 +9,12 @@ import {
   parsePairingUrl,
   randomId
 } from "./crypto.js";
-import { createReceiveSink, supportsOpfsStreaming } from "./file-sink.js";
+import {
+  clearPartialReceiveFiles,
+  createReceiveSink,
+  loadPartialReceiveMeta,
+  supportsOpfsStreaming
+} from "./file-sink.js";
 import { consumePendingShare, formatSharedText } from "./share-target.js";
 import { filterPeersExcludingSelf, formatPeerLabel } from "./peer-utils.js";
 import { sha256BlobStream } from "./sha256.js";
@@ -25,7 +30,8 @@ import {
   MAX_FILE_BYTES,
   OFFER_TTL_MS,
   ReplayGuard,
-  TransferStore
+  TransferStore,
+  buildAcceptPayload
 } from "./transfer-fsm.js";
 import {
   WsSession,
@@ -307,14 +313,16 @@ async function handleWsTextFrame(rawText) {
     }
     wsSession.sendAck(env.msgId, "ok");
     if (!res.duplicate) {
-      streamOfferToPeer(res.offer, receiverId, res.controller);
+      streamOfferToPeer(res.offer, receiverId, res.controller, acc.receivedChunks);
     }
     return;
   }
 
   if (env.type === "file-cancel") {
     const cancelMsg = JSON.parse(decodeUtf8(plainBytes));
-    if (store.cancelIncoming(cancelMsg.fileId, "发送端已取消")) {
+    const isTransient = cancelMsg.reason === "transfer_failed";
+    if (store.cancelIncoming(cancelMsg.fileId, isTransient ? "发送端传输中断，可重试续传" : "发送端已取消", isTransient)) {
+      if (!isTransient) clearPartialReceiveFiles(cancelMsg.fileId).catch(() => {});
       rerenderIncoming();
       releaseWakeLockIfIdle();
     }
@@ -329,8 +337,9 @@ async function handleWsTextFrame(rawText) {
       wsSession.sendAck(env.msgId, "error", check.code);
       return;
     }
-    const sink = await createReceiveSink(meta.fileId, meta);
-    const res = store.registerIncomingMeta(meta, sink);
+    const resumeChunks = await loadPartialReceiveMeta(meta.fileId, meta);
+    const sink = await createReceiveSink(meta.fileId, meta, { resumeChunks });
+    const res = store.registerIncomingMeta(meta, sink, Date.now(), resumeChunks);
     if (!res.ok) {
       sink.abort();
       wsSession.sendAck(env.msgId, "error", res.code);
@@ -447,6 +456,7 @@ async function acceptIncomingOffer(fileId) {
     if (!ok) return;
   }
 
+  const resumeChunks = await loadPartialReceiveMeta(fileId, current);
   const res = store.beginAccept(fileId);
   if (!res.ok) {
     if (res.reason === "PAYLOAD_TOO_LARGE") setFeedback("文件超过 200 MB 上限", "error");
@@ -454,6 +464,7 @@ async function acceptIncomingOffer(fileId) {
     return;
   }
   const offer = res.offer;
+  offer.receivedChunks = resumeChunks.length;
   rerenderIncoming();
   await acquireWakeLock();
 
@@ -462,11 +473,7 @@ async function acceptIncomingOffer(fileId) {
       type: "file-accept",
       fileId,
       targetDeviceId: offer.senderDeviceId,
-      plaintext: {
-        fileId,
-        receiverDeviceId: state.deviceId,
-        receiverName: state.deviceName
-      }
+      plaintext: buildAcceptPayload(fileId, state.deviceId, state.deviceName, resumeChunks)
     });
     store.confirmAccept(fileId);
   } catch (err) {
@@ -479,6 +486,7 @@ async function acceptIncomingOffer(fileId) {
 
 function dismissIncomingOffer(fileId) {
   store.dismissIncoming(fileId);
+  clearPartialReceiveFiles(fileId).catch(() => {});
   rerenderIncoming();
   releaseWakeLockIfIdle();
 }
@@ -500,7 +508,7 @@ async function cancelOutgoingOffer(fileId) {
   await releaseWakeLockIfIdle();
 }
 
-async function streamOfferToPeer(st, receiverDeviceId, controller) {
+async function streamOfferToPeer(st, receiverDeviceId, controller, skipChunks = []) {
   rerenderOutgoing();
   await acquireWakeLock();
   let succeeded = false;
@@ -526,8 +534,17 @@ async function streamOfferToPeer(st, receiverDeviceId, controller) {
       }
     });
 
-    let completed = 0;
-    const queue = Array.from({ length: meta.totalChunks }, (_, i) => i);
+    const skipSet = new Set(
+      (Array.isArray(skipChunks) ? skipChunks : []).filter(
+        (i) => Number.isInteger(i) && i >= 0 && i < meta.totalChunks
+      )
+    );
+    let completed = skipSet.size;
+    if (completed > 0) {
+      store.updateOutgoingProgress(meta.fileId, receiverDeviceId, completed);
+      rerenderOutgoing();
+    }
+    const queue = Array.from({ length: meta.totalChunks }, (_, i) => i).filter((i) => !skipSet.has(i));
 
     async function worker() {
       try {
