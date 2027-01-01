@@ -82,6 +82,8 @@ func Start(cli *client.Client, cfgPath string, onWake func(), onChanged func()) 
 	mux.HandleFunc("/api/local/open-dir", s.requireAuth(s.handleOpenDir))
 	mux.HandleFunc("/api/local/copy-history", s.requireAuth(s.handleCopyHistory))
 	mux.HandleFunc("/api/local/clear-history", s.requireAuth(s.handleClearHistory))
+	mux.HandleFunc("/api/local/diagnostics", s.requireAuth(s.handleDiagnostics))
+	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if !s.isValidHost(r.Host) {
@@ -117,6 +119,18 @@ func Start(cli *client.Client, cfgPath string, onWake func(), onChanged func()) 
 		_ = s.httpSrv.Serve(ln)
 	}()
 	return s, nil
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if !s.isValidHost(r.Host) {
+		http.Error(w, "forbidden host", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_ = json.NewEncoder(w).Encode(s.cli.Diagnostics())
 }
 
 func (s *Server) BaseURL() string {

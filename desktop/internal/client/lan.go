@@ -295,12 +295,15 @@ func shouldFallbackFromLAN(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, ErrDeviceOffline) {
+		return false
+	}
 	var rlErr *RateLimitError
 	if errors.As(err, &rlErr) {
 		return false
 	}
-	msg := err.Error()
-	if strings.Contains(msg, "(HTTP 4") || strings.Contains(msg, "不在线") {
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
 		return false
 	}
 	return true

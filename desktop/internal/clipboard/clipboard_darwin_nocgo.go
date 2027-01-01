@@ -3,12 +3,16 @@
 package clipboard
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const darwinClipboardTimeout = 2 * time.Second
 
 type darwinNoCGOWriter struct{}
 
@@ -20,7 +24,10 @@ func utf8Env() []string {
 }
 
 func (d *darwinNoCGOWriter) WriteText(text string) error {
-	cmd := exec.Command("pbcopy")
+	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pbcopy")
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Env = utf8Env()
 	cmd.Stdin = strings.NewReader(text)
 	if err := cmd.Run(); err != nil {
@@ -30,7 +37,10 @@ func (d *darwinNoCGOWriter) WriteText(text string) error {
 }
 
 func (d *darwinNoCGOWriter) ReadText() (string, error) {
-	cmd := exec.Command("pbpaste")
+	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pbpaste")
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Env = utf8Env()
 	out, err := cmd.Output()
 	if err != nil {
@@ -48,8 +58,11 @@ func (d *darwinNoCGOWriter) WriteFiles(paths []string) error {
 		abs = paths[0]
 	}
 	if p, err := exec.LookPath("osascript"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
+		defer cancel()
 		script := "on run argv\nset the clipboard to POSIX file (item 1 of argv)\nend run"
-		cmd := exec.Command(p, "-e", script, "--", abs)
+		cmd := exec.CommandContext(ctx, p, "-e", script, "--", abs)
+		cmd.WaitDelay = 500 * time.Millisecond
 		cmd.Env = utf8Env()
 		if err := cmd.Run(); err == nil {
 			return nil

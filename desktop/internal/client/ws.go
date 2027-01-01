@@ -151,12 +151,15 @@ func (c *WSConn) WriteText(data []byte) error   { return c.writeFrame(wsOpText, 
 func (c *WSConn) WriteBinary(data []byte) error { return c.writeFrame(wsOpBinary, data) }
 func (c *WSConn) WritePong(data []byte) error   { return c.writeFrame(wsOpPong, data) }
 func (c *WSConn) Close() error {
+	// Set a short deadline before acquiring wmu so any in-flight Write unblocks promptly.
+	_ = c.conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if c.closed {
 		return nil
 	}
 	c.closed = true
+	_ = c.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 	_ = c.writeFrameLocked(wsOpClose, nil)
 	return c.conn.Close()
 }

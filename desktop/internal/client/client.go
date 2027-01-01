@@ -110,6 +110,7 @@ type Client struct {
 	dnd            bool
 	lockBuf        []string
 	history        []HistoryItem
+	diagRing       []string
 	incomingOffers map[string]*IncomingOffer
 	outgoingOffers map[string]*outgoingOfferState
 
@@ -398,9 +399,55 @@ func (c *Client) recordHistory(item HistoryItem) {
 	}
 }
 
+func (c *Client) recordDiag(msg string) {
+	entry := fmt.Sprintf("%s %s", time.Now().Format(time.RFC3339), msg)
+	c.mu.Lock()
+	c.diagRing = append(c.diagRing, entry)
+	if len(c.diagRing) > 30 {
+		c.diagRing = c.diagRing[len(c.diagRing)-30:]
+	}
+	c.mu.Unlock()
+}
+
+// Diagnostics returns a sanitized runtime snapshot with zero secrets, keys, or auth tokens.
+func (c *Client) Diagnostics() map[string]any {
+	locked := c.clip.IsLocked()
+	c.mu.RLock()
+	events := append([]string(nil), c.diagRing...)
+	snap := map[string]any{
+		"deviceName":     c.cfg.Device.Name,
+		"status":         c.status,
+		"dnd":            c.dnd,
+		"locked":         locked,
+		"transportMode":  c.cfg.Transport.Mode,
+		"relayMode":      c.cfg.Transport.RelayMode,
+		"lanEnabled":     c.lanAddr != "",
+		"lockBufLen":     len(c.lockBuf),
+		"activeIncoming": len(c.incomingOffers),
+		"activeOutgoing": len(c.outgoingOffers),
+		"recentEvents":   events,
+	}
+	c.mu.RUnlock()
+	return snap
+}
+
 func (c *Client) flushLockQueueIfUnlocked() {
-	if c.clip.IsLocked() {
+	locked := c.clip.IsLocked()
+	c.mu.RLock()
+	curStatus := c.status
+	c.mu.RUnlock()
+	if locked {
+		if curStatus == "online" {
+			c.sendStatusFrame("locked")
+			c.setStatus("locked")
+			c.recordDiag("session locked")
+		}
 		return
+	}
+	if curStatus == "locked" {
+		c.sendStatusFrame("online")
+		c.setStatus("online")
+		c.recordDiag("session unlocked")
 	}
 	c.mu.Lock()
 	pending := c.lockBuf
@@ -412,6 +459,9 @@ func (c *Client) flushLockQueueIfUnlocked() {
 	text := strings.Join(pending, "\n")
 	if err := c.clip.WriteText(text); err != nil {
 		log.Printf("FLUSH_LOCK_QUEUE_ERROR: %v", err)
+		c.recordDiag(fmt.Sprintf("flush lock queue error: %v", err))
+	} else {
+		c.recordDiag(fmt.Sprintf("flushed %d buffered text item(s)", len(pending)))
 	}
 }
 

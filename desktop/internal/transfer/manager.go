@@ -25,8 +25,9 @@ var (
 )
 
 const (
-	maxTotalChunks = 10000
-	maxChunkSize   = 4 * 1024 * 1024 // 4 MiB hard cap per chunk
+	maxTotalChunks     = 10000
+	maxChunkSize       = 4 * 1024 * 1024 // 4 MiB hard cap per chunk
+	maxActiveTransfers = 8
 )
 
 type activeTransfer struct {
@@ -93,6 +94,8 @@ func (m *Manager) RegisterMeta(meta protocol.PlaintextFileMeta) error {
 	if old, ok := m.active[meta.FileID]; ok {
 		_ = old.file.Close()
 		_ = os.Remove(old.partPath)
+	} else if len(m.active) >= maxActiveTransfers {
+		return ErrLimitExceeded
 	}
 	partPath := filepath.Join(m.partDir, meta.FileID+".part")
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)

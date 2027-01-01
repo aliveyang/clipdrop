@@ -35,6 +35,19 @@ func chooseChunkSize(fileSize int64) int {
 
 // sendEncryptedEnvelope marshals plaintext, computes canonical AAD, encrypts with AES-256-GCM,
 // and posts the resulting JSON envelope to /api/send.
+// ErrDeviceOffline is returned when the relay or peer reports HTTP 409 (target offline).
+var ErrDeviceOffline = errors.New("目标设备当前不在线")
+
+// HTTPError carries a typed HTTP status code for non-200 relay/LAN responses.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("发送失败 (HTTP %d): %s", e.StatusCode, e.Body)
+}
+
 // RateLimitError carries the server's Retry-After delay (capped) for HTTP 429 responses.
 type RateLimitError struct {
 	RetryAfter time.Duration
@@ -164,7 +177,7 @@ func (c *Client) doSendRequest(req *http.Request) (*SendResult, error) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusConflict {
-		return nil, errors.New("目标设备当前不在线")
+		return nil, ErrDeviceOffline
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, &RateLimitError{
@@ -173,7 +186,10 @@ func (c *Client) doSendRequest(req *http.Request) (*SendResult, error) {
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("发送失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
 	}
 	var out SendResult
 	if err := json.Unmarshal(body, &out); err != nil {

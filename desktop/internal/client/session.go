@@ -175,7 +175,10 @@ func (c *Client) sendStatusFrame(status string) {
 		DeviceID: deviceID,
 		Status:   status,
 	})
-	_ = ws.WriteText(frame)
+	if err := ws.WriteText(frame); err != nil {
+		log.Printf("SEND_STATUS_ERROR status=%s: %v", status, err)
+		c.recordDiag(fmt.Sprintf("send status error: %v", err))
+	}
 }
 
 func (c *Client) sendAck(ws *WSConn, msgID, status, code string) {
@@ -191,7 +194,10 @@ func (c *Client) sendAck(ws *WSConn, msgID, status, code string) {
 		Code:     code,
 	}
 	raw, _ := json.Marshal(ack)
-	_ = ws.WriteText(raw)
+	if err := ws.WriteText(raw); err != nil {
+		log.Printf("SEND_ACK_ERROR msgId=%s status=%s: %v", msgID, status, err)
+		c.recordDiag(fmt.Sprintf("send ack error: %v", err))
+	}
 }
 
 func (c *Client) handleTextFrame(ws *WSConn, payload []byte) {

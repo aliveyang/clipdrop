@@ -3,11 +3,23 @@
 package autostart
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 )
+
+const darwinLaunchctlTimeout = 3 * time.Second
+
+func runLaunchctl(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), darwinLaunchctlTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "launchctl", args...)
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd.Output()
+}
 
 func launchAgentPath() (string, error) {
 	home, err := os.UserHomeDir()
@@ -26,7 +38,7 @@ func IsEnabled() bool {
 		return false
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	if out, err := exec.Command("launchctl", "print-disabled", domain).Output(); err == nil {
+	if out, err := runLaunchctl("print-disabled", domain); err == nil {
 		if isLaunchAgentDisabledInPrintOutput(string(out), darwinLaunchAgentLabel) {
 			return false
 		}
@@ -48,7 +60,7 @@ func SetEnabled(enable bool) error {
 		}
 		// Disable future login launches without calling `launchctl bootout`,
 		// which would immediately SIGTERM the currently running instance if launched by launchd.
-		_ = exec.Command("launchctl", "disable", domainTarget).Run()
+		_, _ = runLaunchctl("disable", domainTarget)
 		return nil
 	}
 
@@ -95,6 +107,6 @@ func SetEnabled(enable bool) error {
 		return err
 	}
 	// Clear any prior disabled override without immediately spawning a second instance.
-	_ = exec.Command("launchctl", "enable", domainTarget).Run()
+	_, _ = runLaunchctl("enable", domainTarget)
 	return nil
 }
