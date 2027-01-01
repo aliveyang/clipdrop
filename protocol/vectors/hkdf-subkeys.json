@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "algorithm": "HKDF-SHA256",
+  "infoPrefix": "clipdrop-v2|",
+  "keyLengthBytes": 32,
+  "masterKeyBase64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "cases": [
+    {
+      "name": "room-a",
+      "roomId": "AbCdEfGhIjKlMnOpQrStUv",
+      "expectedHex": {
+        "text": "b196de470264c73650339d7b2b28d97e21824b7805d90e27c1d60dc62c746998",
+        "chunk": "3360bec68f5ac6c568fd42285b82ba5467cf44421d575d4538cf03c6353f1f96",
+        "lan": "6f9525865dd1ba68270a2eb5162155d2c57c04b1a3097220952560f09cd835a8",
+        "auth": "e834c8dd37c5ce67346b762c7d96e330420bc6e23a0a0ce9ade4fe039976eb66"
+      }
+    },
+    {
+      "name": "room-b-domain-separation",
+      "roomId": "ZyXwVuTsRqPoNmLkJiHgFe",
+      "expectedHex": {
+        "text": "68ae7b6fdd01c11a459e345ce7925928592be5e5721af320d619df328c9b86c5",
+        "chunk": "6898cc833d2da3f13a224c63d7b835aeb197e9dcdab8262de69c8f58973082e3",
+        "lan": "92aa74bf022db5fe26b94052bde742000c53ae9bfa264a5a761408b0f08c46e1",
+        "auth": "e0d4ebf60a55e0f7159b80335a5bf710de8673f2525631dc48ba31b59e212a47"
+      }
+    }
+  ]
+}

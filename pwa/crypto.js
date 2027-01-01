@@ -116,6 +116,47 @@ export function decodeBinaryWsFrame(arrayBuffer) {
   return { meta, ciphertext };
 }
 
+export const HKDF_INFO_PREFIX = "clipdrop-v2|";
+export const SUBKEY_PURPOSES = Object.freeze(["text", "chunk", "lan", "auth"]);
+
+/**
+ * RFC 5869 HKDF-SHA256 derivation via Web Crypto API.
+ * Note: v1 room key remains active on the wire by default until explicit cutover.
+ */
+export async function deriveHkdfSha256(ikmBytes, saltBytes, infoStr, byteLength = 32) {
+  const baseKey = await globalThis.crypto.subtle.importKey("raw", ikmBytes, "HKDF", false, ["deriveBits"]);
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: saltBytes,
+      info: enc.encode(infoStr)
+    },
+    baseKey,
+    byteLength * 8
+  );
+  return new Uint8Array(bits);
+}
+
+/**
+ * Derives 32-byte domain-separated subkeys ({ text, chunk, lan, auth }) from a v2 master room key.
+ */
+export async function deriveRoomSubkeys(keyBase64url, roomId) {
+  const raw = base64UrlToBytes(keyBase64url);
+  if (raw.byteLength !== 32) {
+    throw new Error(`Expected 32-byte master key, got ${raw.byteLength}`);
+  }
+  if (!roomId) {
+    throw new Error("Expected non-empty roomId");
+  }
+  const salt = enc.encode(roomId);
+  const out = {};
+  for (const purpose of SUBKEY_PURPOSES) {
+    out[purpose] = await deriveHkdfSha256(raw, salt, `${HKDF_INFO_PREFIX}${purpose}`, 32);
+  }
+  return out;
+}
+
 export function parsePairingUrl(rawUrl) {
   let u;
   try {

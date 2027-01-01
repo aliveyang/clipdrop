@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { deriveRoomSubkeys } from "../pwa/crypto.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -185,6 +186,20 @@ for (const c of fnVec.cases) {
     assert.ok(out.endsWith(c.expectedSuffix), `Filename lost suffix [${c.name}]: ${out}`);
   }
   passed++;
+}
+
+// 5. HKDF-SHA256 v2 subkey derivation vectors
+const hkdfVec = readJson("protocol/vectors/hkdf-subkeys.json");
+const seenSubkeys = new Map();
+for (const c of hkdfVec.cases) {
+  const derived = await deriveRoomSubkeys(hkdfVec.masterKeyBase64url, c.roomId);
+  for (const [purpose, expectedHex] of Object.entries(c.expectedHex)) {
+    const actualHex = Buffer.from(derived[purpose]).toString("hex");
+    assert.equal(actualHex, expectedHex, `HKDF mismatch [${c.name}/${purpose}]`);
+    assert.ok(!seenSubkeys.has(actualHex), `HKDF domain collision [${c.name}/${purpose}] with ${seenSubkeys.get(actualHex)}`);
+    seenSubkeys.set(actualHex, `${c.name}/${purpose}`);
+    passed++;
+  }
 }
 
 console.log(`NODE_WEBCRYPTO_VECTORS_PASS: ${passed} checks passed`);
