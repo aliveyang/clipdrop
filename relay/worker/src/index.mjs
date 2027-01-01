@@ -35,10 +35,35 @@ function checkCircuitBreaker(env, byteLen) {
   return true;
 }
 
+const MAX_REGISTER_BUCKETS = 1000;
+const HARD_CAP_REGISTER_BUCKETS = 2000;
+
+function pruneRegisterBuckets(now, windowMs) {
+  for (const [key, timestamps] of registerBuckets.entries()) {
+    const active = timestamps.filter((t) => now - t < windowMs);
+    if (active.length === 0) {
+      registerBuckets.delete(key);
+    } else if (active.length !== timestamps.length) {
+      registerBuckets.set(key, active);
+    }
+  }
+  if (registerBuckets.size > HARD_CAP_REGISTER_BUCKETS) {
+    const overflow = registerBuckets.size - HARD_CAP_REGISTER_BUCKETS;
+    let removed = 0;
+    for (const key of registerBuckets.keys()) {
+      registerBuckets.delete(key);
+      if (++removed >= overflow) break;
+    }
+  }
+}
+
 function checkRegisterIpLimit(env, ip) {
   const now = Date.now();
   const limit = Number(env.REGISTER_PER_IP_PER_HOUR || 10);
   const windowMs = 3600_000;
+  if (registerBuckets.size > MAX_REGISTER_BUCKETS) {
+    pruneRegisterBuckets(now, windowMs);
+  }
   const arr = (registerBuckets.get(ip) || []).filter((t) => now - t < windowMs);
   if (arr.length >= limit) {
     return false;

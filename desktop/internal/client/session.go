@@ -402,23 +402,36 @@ func (c *Client) processDecryptedChunkWithAck(ack func(msgID, status, code strin
 			FileName:  fileName,
 			Timestamp: time.Now().UnixMilli(),
 		})
-		if !c.IsDND() {
-			c.mu.RLock()
-			fileAction := c.cfg.Receive.FileAction
-			c.mu.RUnlock()
-			if fileAction == "copy_path" {
-				_ = c.clip.WriteText(finalPath)
-			} else {
-				if err := c.clip.WriteFiles([]string{finalPath}); err != nil {
-					log.Printf("CLIPBOARD_FILE_FALLBACK: %v", err)
-					_ = c.clip.WriteText(finalPath)
+		log.Printf("FILE_SAVED: %s", finalPath)
+		// Acknowledge after file.Sync()/SHA-256/rename succeeds, before potentially slow clipboard helpers.
+		ack(env.MsgID, "ok", "")
+
+		c.mu.RLock()
+		fileAction := c.cfg.Receive.FileAction
+		dnd := c.dnd
+		onFile := c.OnFile
+		c.mu.RUnlock()
+		meta := protocol.PlaintextFileMeta{FileID: env.FileID, Name: fileName}
+		go func() {
+			if !dnd {
+				if fileAction == "copy_path" {
+					if err := c.clip.WriteText(finalPath); err != nil {
+						log.Printf("CLIPBOARD_ERROR: %v", err)
+					}
+				} else {
+					if err := c.clip.WriteFiles([]string{finalPath}); err != nil {
+						log.Printf("CLIPBOARD_FILE_FALLBACK: %v", err)
+						if err2 := c.clip.WriteText(finalPath); err2 != nil {
+							log.Printf("CLIPBOARD_ERROR: %v", err2)
+						}
+					}
 				}
 			}
-		}
-		log.Printf("FILE_SAVED: %s", finalPath)
-		if c.OnFile != nil {
-			c.OnFile(finalPath, protocol.PlaintextFileMeta{FileID: env.FileID, Name: fileName})
-		}
+			if onFile != nil {
+				onFile(finalPath, meta)
+			}
+		}()
+		return
 	}
 	ack(env.MsgID, "ok", "")
 }

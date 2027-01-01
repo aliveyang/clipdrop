@@ -56,30 +56,34 @@ func (l *linuxWriter) WriteText(text string) error {
 	return fmt.Errorf("CLIPBOARD_ERROR: no clipboard tool found (wl-copy/xclip/xsel)")
 }
 
+// runClipboardOutput runs a clipboard read helper with a bounded timeout and WaitDelay.
+func runClipboardOutput(timeout time.Duration, path string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("%s timed out after %s", filepath.Base(path), timeout)
+		}
+		return "", fmt.Errorf("%s failed: %w", filepath.Base(path), err)
+	}
+	return string(out), nil
+}
+
 func (l *linuxWriter) ReadText() (string, error) {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if path, err := exec.LookPath("wl-paste"); err == nil {
-			out, err := exec.Command(path, "--no-newline").Output()
-			if err != nil {
-				return "", fmt.Errorf("wl-paste failed: %w", err)
-			}
-			return string(out), nil
+			return runClipboardOutput(clipboardCmdTimeout, path, "--no-newline")
 		}
 		return "", fmt.Errorf("CLIPBOARD_ERROR: wl-paste not found")
 	}
 	if path, err := exec.LookPath("xclip"); err == nil {
-		out, err := exec.Command(path, "-selection", "clipboard", "-o").Output()
-		if err != nil {
-			return "", fmt.Errorf("xclip read failed: %w", err)
-		}
-		return string(out), nil
+		return runClipboardOutput(clipboardCmdTimeout, path, "-selection", "clipboard", "-o")
 	}
 	if path, err := exec.LookPath("xsel"); err == nil {
-		out, err := exec.Command(path, "--clipboard", "--output").Output()
-		if err != nil {
-			return "", fmt.Errorf("xsel read failed: %w", err)
-		}
-		return string(out), nil
+		return runClipboardOutput(clipboardCmdTimeout, path, "--clipboard", "--output")
 	}
 	return "", fmt.Errorf("CLIPBOARD_ERROR: no clipboard reader found (wl-paste/xclip/xsel)")
 }
