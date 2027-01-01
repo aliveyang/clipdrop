@@ -3,47 +3,55 @@
 package clipboard
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const clipboardCmdTimeout = 1500 * time.Millisecond
 
 type linuxWriter struct{}
 
 func NewPlatformWriter() Writer { return &linuxWriter{} }
+
+// runClipboardCmd executes a clipboard helper with a bounded timeout and closed stdio.
+// WaitDelay ensures Wait() cannot hang if a forked background process (e.g. wl-copy) keeps a pipe open.
+func runClipboardCmd(timeout time.Duration, input string, path string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.Stdin = strings.NewReader(input)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("%s timed out after %s", filepath.Base(path), timeout)
+		}
+		return fmt.Errorf("%s failed: %w", filepath.Base(path), err)
+	}
+	return nil
+}
 
 // WriteText pipes UTF-8 text to wl-copy (Wayland) or xclip/xsel (X11).
 // Stdout and Stderr are set to nil so wl-copy's forked background process never hangs Go's Wait().
 func (l *linuxWriter) WriteText(text string) error {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if path, err := exec.LookPath("wl-copy"); err == nil {
-			cmd := exec.Command(path, "--type", "text/plain;charset=utf-8")
-			cmd.Stdin = strings.NewReader(text)
-			cmd.Stdout = nil
-			cmd.Stderr = nil
-			if err := cmd.Run(); err != nil {
-				return fmt.Errorf("wl-copy failed: %w", err)
-			}
-			return nil
+			return runClipboardCmd(clipboardCmdTimeout, text, path, "--type", "text/plain;charset=utf-8")
 		}
 		return fmt.Errorf("CLIPBOARD_ERROR: wl-copy not found on Wayland (install wl-clipboard)")
 	}
 	if path, err := exec.LookPath("xclip"); err == nil {
-		cmd := exec.Command(path, "-selection", "clipboard")
-		cmd.Stdin = strings.NewReader(text)
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-		return cmd.Run()
+		return runClipboardCmd(clipboardCmdTimeout, text, path, "-selection", "clipboard")
 	}
 	if path, err := exec.LookPath("xsel"); err == nil {
-		cmd := exec.Command(path, "--clipboard", "--input")
-		cmd.Stdin = strings.NewReader(text)
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-		return cmd.Run()
+		return runClipboardCmd(clipboardCmdTimeout, text, path, "--clipboard", "--input")
 	}
 	return fmt.Errorf("CLIPBOARD_ERROR: no clipboard tool found (wl-copy/xclip/xsel)")
 }
@@ -94,19 +102,11 @@ func (l *linuxWriter) WriteFiles(paths []string) error {
 	payload := b.String()
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if path, err := exec.LookPath("wl-copy"); err == nil {
-			cmd := exec.Command(path, "--type", "text/uri-list")
-			cmd.Stdin = strings.NewReader(payload)
-			cmd.Stdout = nil
-			cmd.Stderr = nil
-			return cmd.Run()
+			return runClipboardCmd(clipboardCmdTimeout, payload, path, "--type", "text/uri-list")
 		}
 	}
 	if path, err := exec.LookPath("xclip"); err == nil {
-		cmd := exec.Command(path, "-selection", "clipboard", "-t", "text/uri-list")
-		cmd.Stdin = strings.NewReader(payload)
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-		return cmd.Run()
+		return runClipboardCmd(clipboardCmdTimeout, payload, path, "-selection", "clipboard", "-t", "text/uri-list")
 	}
 	return l.WriteText(paths[0])
 }
