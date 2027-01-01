@@ -1,4 +1,4 @@
-const CACHE_NAME = "clipdrop-static-v10";
+const CACHE_NAME = "clipdrop-static-v11";
 const SHARE_DB_NAME = "clipdrop-share-v1";
 const SHARE_STORE_NAME = "pending";
 const SHARE_KEY = "latest";
@@ -6,7 +6,6 @@ const SHARE_TTL_MS = 10 * 60 * 1000;
 
 const STATIC_ASSETS = [
   "/",
-  "/index.html",
   "/styles.css",
   "/app.js",
   "/crypto.js",
@@ -105,26 +104,47 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/")) {
     return;
   }
-  // Network-first for HTML navigation so pairing updates propagate immediately
+  // Stale-while-revalidate for HTML navigation so cached shell renders immediately
   if (event.request.mode === "navigate" || url.pathname.startsWith("/r/")) {
     event.respondWith(
-      fetch(event.request).catch(() => caches.match(event.request).then((r) => r || caches.match("/index.html")))
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match("/").then((cached) => {
+          const networkPromise = fetch("/")
+            .then((res) => {
+              if (res.ok) {
+                cache.put("/", res.clone()).catch(() => {});
+              }
+              return res;
+            })
+            .catch(() => null);
+          if (cached) {
+            event.waitUntil(networkPromise);
+            return cached;
+          }
+          return networkPromise.then((res) => res || caches.match("/"));
+        })
+      )
     );
     return;
   }
-  // Network-first for static assets so PWA protocol upgrades take effect immediately without stale cache
+  // Cache-first with background refresh (stale-while-revalidate) for static assets
   event.respondWith(
-    fetch(event.request)
-      .then((res) => {
-        if (res.ok && event.request.method === "GET") {
-          const copy = res.clone();
-          caches
-            .open(CACHE_NAME)
-            .then((c) => c.put(event.request, copy))
-            .catch(() => {});
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.match(event.request).then((cached) => {
+        const networkPromise = fetch(event.request)
+          .then((res) => {
+            if (res.ok && event.request.method === "GET") {
+              cache.put(event.request, res.clone()).catch(() => {});
+            }
+            return res;
+          })
+          .catch(() => null);
+        if (cached) {
+          event.waitUntil(networkPromise);
+          return cached;
         }
-        return res;
+        return networkPromise.then((res) => res || Response.error());
       })
-      .catch(() => caches.match(event.request))
+    )
   );
 });

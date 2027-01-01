@@ -212,6 +212,17 @@ export class WsSession {
     return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
+  isConnecting() {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.CONNECTING);
+  }
+
+  isActive() {
+    return Boolean(
+      this.ws &&
+        (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    );
+  }
+
   sendJson(obj) {
     if (this.isOpen()) {
       this.ws.send(JSON.stringify(obj));

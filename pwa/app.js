@@ -46,6 +46,24 @@ import {
 
 const WARN_MEMORY_BYTES = 50 * 1024 * 1024;
 const CHUNK_CONCURRENCY = 4;
+const LAST_PAIRED_KEY = "clipdrop_last_paired";
+
+function setLastPairedFlag(paired) {
+  try {
+    if (paired) localStorage.setItem(LAST_PAIRED_KEY, "1");
+    else localStorage.removeItem(LAST_PAIRED_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function hasLastPairedFlag() {
+  try {
+    return localStorage.getItem(LAST_PAIRED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 const store = new TransferStore();
 const replayGuard = new ReplayGuard();
@@ -162,48 +180,56 @@ const wsSession = new WsSession({
   onRevoked: () => setStatus("warn", "配对已失效，请重新扫码")
 });
 
-async function refreshRoomStatus() {
-  if (!state.roomId) return;
-  try {
-    const res = await fetch(`/api/room/status?roomId=${encodeURIComponent(state.roomId)}`, {
-      headers: state.pwaAuthToken ? { "X-PWA-Auth-Token": state.pwaAuthToken } : {}
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    const peers = filterPeersExcludingSelf(data.devices || [], state.deviceId);
-    state.peerNames = peers.map((d) => d.name);
+let inFlightStatusPromise = null;
 
-    const peersSig = peers.map((p) => `${p.deviceId}:${p.name}:${p.status}`).join("|");
-    if (peersSig !== state.peersSig) {
-      state.peersSig = peersSig;
-      const sel = $("targetSelect");
-      const prev = sel.value;
-      sel.innerHTML = `<option value="">全部设备</option>`;
-      for (const p of peers) {
-        const opt = document.createElement("option");
-        opt.value = p.deviceId;
-        opt.textContent = formatPeerLabel(p);
-        sel.appendChild(opt);
+function refreshRoomStatus() {
+  if (!state.roomId) return Promise.resolve();
+  if (inFlightStatusPromise) return inFlightStatusPromise;
+  inFlightStatusPromise = (async () => {
+    try {
+      const res = await fetch(`/api/room/status?roomId=${encodeURIComponent(state.roomId)}`, {
+        headers: state.pwaAuthToken ? { "X-PWA-Auth-Token": state.pwaAuthToken } : {}
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const peers = filterPeersExcludingSelf(data.devices || [], state.deviceId);
+      state.peerNames = peers.map((d) => d.name);
+
+      const peersSig = peers.map((p) => `${p.deviceId}:${p.name}:${p.status}`).join("|");
+      if (peersSig !== state.peersSig) {
+        state.peersSig = peersSig;
+        const sel = $("targetSelect");
+        const prev = sel.value;
+        sel.innerHTML = `<option value="">全部设备</option>`;
+        for (const p of peers) {
+          const opt = document.createElement("option");
+          opt.value = p.deviceId;
+          opt.textContent = formatPeerLabel(p);
+          sel.appendChild(opt);
+        }
+        sel.value = peers.some((p) => p.deviceId === prev) ? prev : "";
       }
-      sel.value = peers.some((p) => p.deviceId === prev) ? prev : "";
-    }
 
-    const wsConnected = wsSession.isOpen();
-    if (peers.length === 0) {
-      setStatus("warn", wsConnected ? "仅本机在线" : "等待设备在线");
+      const wsConnected = wsSession.isOpen();
+      if (peers.length === 0) {
+        setStatus("warn", wsConnected ? "仅本机在线" : "等待设备在线");
+        updateFooter();
+        return;
+      }
+      const anyLocked = peers.some((d) => d.status === "locked");
+      if (anyLocked) {
+        setStatus("locked", "目标已锁屏");
+      } else {
+        setStatus(wsConnected ? "ok" : "relay", `在线 · ${peers.length} 台`);
+      }
       updateFooter();
-      return;
+    } catch {
+      setStatus("warn", "网络不可达");
+    } finally {
+      inFlightStatusPromise = null;
     }
-    const anyLocked = peers.some((d) => d.status === "locked");
-    if (anyLocked) {
-      setStatus("locked", "目标已锁屏");
-    } else {
-      setStatus(wsConnected ? "ok" : "relay", `在线 · ${peers.length} 台`);
-    }
-    updateFooter();
-  } catch {
-    setStatus("warn", "网络不可达");
-  }
+  })();
+  return inFlightStatusPromise;
 }
 
 async function handleWsTextFrame(rawText) {
@@ -564,6 +590,7 @@ async function tryBindFromPairingUrl(rawUrl) {
     deviceId,
     deviceName
   });
+  setLastPairedFlag(true);
   state.roomId = parsed.roomId;
   state.cryptoKey = cryptoKey;
   state.pwaAuthToken = parsed.pwaAuthToken;
@@ -603,6 +630,7 @@ async function initPairing() {
   }
 
   if (!state.cryptoKey || !state.pwaAuthToken) {
+    setLastPairedFlag(false);
     wsSession.close();
     if (state.statusTimer) {
       clearInterval(state.statusTimer);
@@ -630,12 +658,13 @@ async function initPairing() {
     return;
   }
 
+  setLastPairedFlag(true);
   $("pairingPrompt").classList.add("hidden");
   $("composer").classList.remove("hidden");
   $("menuWrap").classList.remove("hidden");
-  await updateQueueBadge();
   wsSession.connect(getAuth());
-  await refreshRoomStatus();
+  updateQueueBadge();
+  refreshRoomStatus();
   if (state.statusTimer) clearInterval(state.statusTimer);
   state.statusTimer = setInterval(refreshRoomStatus, 8000);
   if (state.uiTickTimer) clearInterval(state.uiTickTimer);
@@ -700,7 +729,7 @@ let lastVisibilityRefreshTs = 0;
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && state.cryptoKey && state.pwaAuthToken) {
-    if (!wsSession.isOpen()) {
+    if (!wsSession.isActive()) {
       wsSession.connect(getAuth());
     }
     const now = Date.now();
@@ -961,6 +990,7 @@ $("resetPairBtn").addEventListener("click", async () => {
   if (!window.confirm("重新绑定会清除当前设备配对，确定继续？")) return;
   wsSession.close();
   await clearPairing();
+  setLastPairedFlag(false);
   state.roomId = null;
   state.cryptoKey = null;
   state.pwaAuthToken = null;
@@ -993,6 +1023,11 @@ if ("launchQueue" in window && typeof window.launchQueue?.setConsumer === "funct
         .catch(() => {});
     }
   });
+}
+
+if (hasLastPairedFlag()) {
+  $("composer").classList.remove("hidden");
+  $("menuWrap").classList.remove("hidden");
 }
 
 initPairing();
