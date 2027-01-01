@@ -53,3 +53,51 @@ func TestRunClipboardOutputSuccess(t *testing.T) {
 		t.Fatalf("expected 'hello', got %q", got)
 	}
 }
+
+func TestParseLockedHint(t *testing.T) {
+	if !parseLockedHint("yes\n") {
+		t.Fatal("expected yes to be locked")
+	}
+	if parseLockedHint("no\n") {
+		t.Fatal("expected no to be unlocked")
+	}
+	if parseLockedHint("") {
+		t.Fatal("expected empty output to be unlocked")
+	}
+}
+
+func TestParseUserSessionIDs(t *testing.T) {
+	sample := `1 1000 yang -     2635 manager -    no  -
+3 1000 yang seat0 6018 user    tty2 yes 16h ago
+7 1001 bob  seat0 7000 user    tty3 no  -
+`
+	got := parseUserSessionIDs(sample, "1000")
+	if len(got) != 1 || got[0] != "3" {
+		t.Fatalf("expected [3], got %v", got)
+	}
+	if empty := parseUserSessionIDs("bad line\n", "1000"); len(empty) != 0 {
+		t.Fatalf("expected empty slice, got %v", empty)
+	}
+}
+
+func TestIsGraphicalSessionLocked(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"wayland locked", "Type=wayland\nActive=yes\nLockedHint=yes\n", true},
+		{"x11 locked", "Type=x11\nActive=yes\nLockedHint=yes\n", true},
+		{"wayland unlocked", "Type=wayland\nActive=yes\nLockedHint=no\n", false},
+		{"inactive graphical", "Type=wayland\nActive=no\nLockedHint=yes\n", false},
+		{"tty session", "Type=tty\nActive=yes\nLockedHint=yes\n", false},
+		{"empty output", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isGraphicalSessionLocked(tc.out); got != tc.want {
+				t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

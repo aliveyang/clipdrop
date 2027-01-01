@@ -9,11 +9,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const clipboardCmdTimeout = 1500 * time.Millisecond
+const (
+	clipboardCmdTimeout = 1500 * time.Millisecond
+	lockCheckTimeout    = 800 * time.Millisecond
+)
 
 type linuxWriter struct{}
 
@@ -115,6 +119,73 @@ func (l *linuxWriter) WriteFiles(paths []string) error {
 	return l.WriteText(paths[0])
 }
 
-func (l *linuxWriter) IsLocked() bool             { return false }
+// parseUserSessionIDs extracts session IDs for the given numeric UID from `loginctl list-sessions --no-legend`.
+// Lines have columns: SESSION UID USER SEAT LEADER CLASS TTY IDLE SINCE (varies slightly by systemd version).
+func parseUserSessionIDs(listOut, uid string) []string {
+	var ids []string
+	for _, line := range strings.Split(listOut, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[1] != uid {
+			continue
+		}
+		if len(fields) >= 6 && fields[5] == "manager" {
+			continue
+		}
+		ids = append(ids, fields[0])
+	}
+	return ids
+}
+
+// parseLockedHint parses `loginctl show-session <id> -p LockedHint --value`.
+func parseLockedHint(out string) bool {
+	return strings.EqualFold(strings.TrimSpace(out), "yes")
+}
+
+// isGraphicalSessionLocked parses `loginctl show-session <id> -p Type -p Active -p LockedHint`
+// and returns true only for an active Wayland/X11 session with LockedHint=yes.
+func isGraphicalSessionLocked(showOut string) bool {
+	var sessType, active, locked string
+	for _, line := range strings.Split(showOut, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "Type":
+			sessType = strings.ToLower(v)
+		case "Active":
+			active = strings.ToLower(v)
+		case "LockedHint":
+			locked = strings.ToLower(v)
+		}
+	}
+	return (sessType == "wayland" || sessType == "x11") && active == "yes" && locked == "yes"
+}
+
+func (l *linuxWriter) IsLocked() bool {
+	loginctlPath, err := exec.LookPath("loginctl")
+	if err != nil {
+		return false
+	}
+	if sessID := strings.TrimSpace(os.Getenv("XDG_SESSION_ID")); sessID != "" {
+		if out, err := runClipboardOutput(lockCheckTimeout, loginctlPath, "show-session", sessID, "-p", "LockedHint", "--value"); err == nil {
+			return parseLockedHint(out)
+		}
+	}
+	listOut, err := runClipboardOutput(lockCheckTimeout, loginctlPath, "list-sessions", "--no-legend")
+	if err != nil {
+		return false
+	}
+	for _, sessID := range parseUserSessionIDs(listOut, strconv.Itoa(os.Getuid())) {
+		showOut, err := runClipboardOutput(lockCheckTimeout, loginctlPath, "show-session", sessID, "-p", "Type", "-p", "Active", "-p", "LockedHint")
+		if err != nil {
+			continue
+		}
+		if isGraphicalSessionLocked(showOut) {
+			return true
+		}
+	}
+	return false
+}
 func (l *linuxWriter) SetLockCallback(func(bool)) {}
 func (l *linuxWriter) Close()                     {}
