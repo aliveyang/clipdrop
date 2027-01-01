@@ -16,6 +16,41 @@ export function friendlyError(codeOrMsg) {
   return map[codeOrMsg] || codeOrMsg || "网络异常，请稍后重试";
 }
 
+const FETCH_TIMEOUT_MS = 15_000;
+const NON_RETRYABLE_STATUSES = new Set([400, 403, 409, 413]);
+
+function makeTimeoutSignal(parentSignal, timeoutMs = FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("请求超时")), timeoutMs);
+  const cleanup = () => clearTimeout(timer);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      cleanup();
+      controller.abort(parentSignal.reason);
+      return { signal: controller.signal, cleanup };
+    }
+    const onAbort = () => {
+      cleanup();
+      controller.abort(parentSignal.reason);
+    };
+    parentSignal.addEventListener("abort", onAbort, { once: true });
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        cleanup();
+        parentSignal.removeEventListener("abort", onAbort);
+      }
+    };
+  }
+  return { signal: controller.signal, cleanup };
+}
+
+function parseRetryAfterMs(headerVal) {
+  const secs = Number.parseInt(String(headerVal || "").trim(), 10);
+  if (!Number.isFinite(secs) || secs <= 0) return 1000;
+  return Math.min(30_000, secs * 1000);
+}
+
 /**
  * Unified encrypted JSON envelope sender (replaces 5 duplicated fetch+encrypt blocks).
  */
@@ -47,15 +82,21 @@ export async function sendEncryptedEnvelope(
   if (fileId) body.fileId = fileId;
   if (targetDeviceId) body.targetDeviceId = targetDeviceId;
 
-  const res = await fetch("/api/send", {
-    method: "POST",
-    signal,
-    headers: {
-      "Content-Type": "application/json",
-      ...(auth.pwaAuthToken ? { "X-PWA-Auth-Token": auth.pwaAuthToken } : {})
-    },
-    body: JSON.stringify(body)
-  });
+  const { signal: reqSignal, cleanup } = makeTimeoutSignal(signal, FETCH_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch("/api/send", {
+      method: "POST",
+      signal: reqSignal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(auth.pwaAuthToken ? { "X-PWA-Auth-Token": auth.pwaAuthToken } : {})
+      },
+      body: JSON.stringify(body)
+    });
+  } finally {
+    cleanup();
+  }
 
   if (allowOfflineStatus && res.status === 409) {
     return { offline: true, msgId, ts };
@@ -92,30 +133,44 @@ export async function sendEncryptedBinaryChunk(
       chunkIndex,
       ts
     });
+    const { signal: reqSignal, cleanup } = makeTimeoutSignal(signal, FETCH_TIMEOUT_MS);
     try {
-      const res = await fetch("/api/send", {
-        method: "POST",
-        signal,
-        headers: {
-          ...(auth.pwaAuthToken ? { "X-PWA-Auth-Token": auth.pwaAuthToken } : {}),
-          "Content-Type": "application/octet-stream",
-          "X-Envelope-Version": "1",
-          "X-Msg-Type": "file-chunk",
-          "X-Room-Id": auth.roomId,
-          "X-Msg-Id": msgId,
-          "X-File-Id": fileId,
-          "X-Chunk-Index": String(chunkIndex),
-          "X-Total-Chunks": String(totalChunks),
-          "X-Ts": String(ts),
-          "X-IV": encChunk.ivBase64url,
-          "X-Device-Id": auth.deviceId,
-          "X-Target-Device-Id": targetDeviceId
-        },
-        body: encChunk.ciphertext
-      });
+      let res;
+      try {
+        res = await fetch("/api/send", {
+          method: "POST",
+          signal: reqSignal,
+          headers: {
+            ...(auth.pwaAuthToken ? { "X-PWA-Auth-Token": auth.pwaAuthToken } : {}),
+            "Content-Type": "application/octet-stream",
+            "X-Envelope-Version": "1",
+            "X-Msg-Type": "file-chunk",
+            "X-Room-Id": auth.roomId,
+            "X-Msg-Id": msgId,
+            "X-File-Id": fileId,
+            "X-Chunk-Index": String(chunkIndex),
+            "X-Total-Chunks": String(totalChunks),
+            "X-Ts": String(ts),
+            "X-IV": encChunk.ivBase64url,
+            "X-Device-Id": auth.deviceId,
+            "X-Target-Device-Id": targetDeviceId
+          },
+          body: encChunk.ciphertext
+        });
+      } finally {
+        cleanup();
+      }
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
-        throw new Error(friendlyError(e.code || `分块 ${chunkIndex + 1} 失败 (HTTP ${res.status})`));
+        const err = new Error(friendlyError(e.code || `分块 ${chunkIndex + 1} 失败 (HTTP ${res.status})`));
+        err.status = res.status;
+        if (NON_RETRYABLE_STATUSES.has(res.status)) {
+          err.nonRetryable = true;
+        }
+        if (res.status === 429) {
+          err.retryAfterMs = parseRetryAfterMs(res.headers?.get?.("Retry-After"));
+        }
+        throw err;
       }
       const out = await res.json();
       if (!out.delivered || out.delivered < 1) {
@@ -124,10 +179,11 @@ export async function sendEncryptedBinaryChunk(
       }
       return out;
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (signal?.aborted || err?.nonRetryable) throw err;
       lastErr = err;
       if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        const waitMs = err?.retryAfterMs || 400 * (attempt + 1);
+        await new Promise((r) => setTimeout(r, waitMs));
       }
     }
   }
@@ -251,7 +307,8 @@ export class WsSession {
         this.onRevoked?.();
         return;
       }
-      const delay = this.backoffMs;
+      const jitter = Math.floor(Math.random() * 400);
+      const delay = this.backoffMs + jitter;
       this.backoffMs = Math.min(30_000, this.backoffMs * 2);
       this.reconnectTimer = setTimeout(() => {
         if (!this.stopped) this.connect(this.auth);

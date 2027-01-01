@@ -13,6 +13,7 @@ const STORAGE_AUTH_HASH = "authHash";
 const STORAGE_PWA_AUTH_HASH = "pwaAuthHash";
 const STORAGE_REVOKED = "revoked";
 const STORAGE_LAST_ACTIVE = "lastActiveTs";
+const STORAGE_BUCKETS = "rateBuckets";
 
 /**
  * RoomDO manages a single ClipDrop room using Cloudflare Durable Objects
@@ -31,6 +32,28 @@ export class RoomDO {
       chunk: { tokens: this._num("CHUNK_BURST", 60), lastRefill: Date.now() }
     };
     this._lastActiveSavedAt = 0;
+    this._bucketsLoaded = false;
+    this._bucketsSavedAt = 0;
+  }
+
+  async _ensureBucketsLoaded() {
+    if (this._bucketsLoaded) return;
+    this._bucketsLoaded = true;
+    const saved = await this.ctx.storage.get(STORAGE_BUCKETS);
+    if (!saved || typeof saved !== "object") return;
+    for (const kind of ["text", "chunk"]) {
+      const b = saved[kind];
+      if (b && Number.isFinite(b.tokens) && Number.isFinite(b.lastRefill)) {
+        this.buckets[kind] = { tokens: b.tokens, lastRefill: b.lastRefill };
+      }
+    }
+  }
+
+  async _persistBuckets(force = false) {
+    const now = Date.now();
+    if (!force && now - this._bucketsSavedAt < 30_000) return;
+    this._bucketsSavedAt = now;
+    await this.ctx.storage.put(STORAGE_BUCKETS, this.buckets);
   }
 
   _num(key, fallback) {
@@ -326,7 +349,9 @@ export class RoomDO {
       isChunk = true;
       senderDeviceId = request.headers.get("X-Sender-Device-Id") || parsed.meta.deviceId || "";
       targetDeviceId = parsed.meta.targetDeviceId || "";
+      await this._ensureBucketsLoaded();
       const rl = this._consumeToken("chunk");
+      await this._persistBuckets(!rl.ok);
       if (!rl.ok) {
         return errorResponse("RATE_LIMITED", 429, "Chunk rate limit exceeded", {
           "Retry-After": String(rl.retryAfterSec)
@@ -366,7 +391,9 @@ export class RoomDO {
       isChunk = env.type === "file-chunk";
       senderDeviceId = request.headers.get("X-Sender-Device-Id") || env.senderDeviceId || env.deviceId || "";
       targetDeviceId = env.targetDeviceId || "";
+      await this._ensureBucketsLoaded();
       const rl = this._consumeToken(isChunk ? "chunk" : "text");
+      await this._persistBuckets(!rl.ok);
       if (!rl.ok) {
         return errorResponse("RATE_LIMITED", 429, "Rate limit exceeded", {
           "Retry-After": String(rl.retryAfterSec)
@@ -503,7 +530,7 @@ export class RoomDO {
         v: 1,
         type: "peer-offline",
         roomId: meta.roomId,
-        msgId: `offline-${Date.now()}`,
+        msgId: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         deviceId,
         ts: Date.now()
       });

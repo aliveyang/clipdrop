@@ -118,7 +118,10 @@ self.addEventListener("fetch", (event) => {
       .then((res) => {
         if (res.ok && event.request.method === "GET") {
           const copy = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
+          caches
+            .open(CACHE_NAME)
+            .then((c) => c.put(event.request, copy))
+            .catch(() => {});
         }
         return res;
       })
