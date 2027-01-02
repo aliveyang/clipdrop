@@ -131,7 +131,7 @@ func New(cfg *config.Config, clip clipboard.Writer, xfer *transfer.Manager) (*Cl
 		clip:           clip,
 		xfer:           xfer,
 		replay:         protocol.NewReplayGuard(protocol.MaxReplaySkew),
-		httpCli:        &http.Client{Timeout: 20 * time.Second},
+		httpCli:        &http.Client{Timeout: 25 * time.Second},
 		reconnect:      make(chan struct{}, 1),
 		status:         "connecting",
 		dnd:            cfg.Startup.DndPaused,

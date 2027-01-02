@@ -15,7 +15,7 @@ export const OFFER_STATUS = Object.freeze({
 export const MAX_FILE_BYTES = 200 * 1024 * 1024;
 export const OFFER_TTL_MS = 5 * 60 * 1000;
 export const REPLAY_WINDOW_MS = 5 * 60 * 1000;
-export const RECEIVE_STALL_TIMEOUT_MS = 30_000;
+export const RECEIVE_STALL_TIMEOUT_MS = 60_000;
 
 const RE_SHA256_HEX = /^[0-9a-fA-F]{64}$/;
 

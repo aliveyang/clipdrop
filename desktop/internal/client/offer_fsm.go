@@ -470,7 +470,7 @@ func (c *Client) streamOfferToPeer(st *outgoingOfferState, receiverDeviceID stri
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("STREAM_OFFER_ERROR fileId=%s peer=%s: %v", meta.FileID, receiverDeviceID, err)
-			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 3*time.Second)
+			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 10*time.Second)
 			_, _, _, cancelErr := c.sendEncryptedEnvelope(cancelCtx, "file-cancel", meta.FileID, receiverDeviceID, protocol.PlaintextFileCancel{
 				FileID: meta.FileID,
 				Reason: "transfer_failed",

@@ -16,7 +16,7 @@ export function friendlyError(codeOrMsg) {
   return map[codeOrMsg] || codeOrMsg || "网络异常，请稍后重试";
 }
 
-const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_TIMEOUT_MS = 25_000;
 const NON_RETRYABLE_STATUSES = new Set([400, 403, 409, 413]);
 
 function makeTimeoutSignal(parentSignal, timeoutMs = FETCH_TIMEOUT_MS) {

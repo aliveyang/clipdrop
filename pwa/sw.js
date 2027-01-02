@@ -1,4 +1,4 @@
-const CACHE_NAME = "clipdrop-static-v13";
+const CACHE_NAME = "clipdrop-static-v14";
 const SHARE_DB_NAME = "clipdrop-share-v1";
 const SHARE_STORE_NAME = "pending";
 const SHARE_KEY = "latest";
